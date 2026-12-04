@@ -1,0 +1,19 @@
+{
+    "version": "2.0.0",
+    "tasks": [
+        {
+            "label": "Dashboard",
+            "type": "shell",
+            "command": "python tools/dash/server.py",
+            "isBackground": true,
+            "problemMatcher": []
+        },
+        {
+            "label": "Dashboard (sim)",
+            "type": "shell",
+            "command": "python tools/dash/server.py --sim",
+            "isBackground": true,
+            "problemMatcher": []
+        }
+    ]
+}

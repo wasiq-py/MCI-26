@@ -1,0 +1,1130 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Balance Bot test bench</title>
+<style>
+  /* Theme: CSS variables, light by default, dark with [data-theme=dark] */
+  :root { --bg:#f3f4f6; --card:#fff; --text:#111827; --muted:#6b7280; --line:#d1d5db;
+          --ok:#15803d; --bad:#b91c1c; --warn:#b45309; --accent:#2563eb; --tx:#1d4ed8; }
+  [data-theme=dark] { --bg:#0f172a; --card:#1e293b; --text:#e5e7eb; --muted:#94a3b8; --line:#334155;
+          --ok:#4ade80; --bad:#f87171; --warn:#fbbf24; --accent:#60a5fa; --tx:#93c5fd; }
+  * { box-sizing:border-box; }
+  body { margin:0; font:15px system-ui,sans-serif; background:var(--bg); color:var(--text); }
+
+  /* ---- always visible: top bar = status + STOP / KILL (left) and the angle box (right) ---- */
+  #top { position:sticky; top:0; z-index:20; display:flex; gap:12px; align-items:flex-start; justify-content:space-between;
+         padding:8px 12px; background:var(--card); border-bottom:1px solid var(--line); }
+  #topLeft { display:flex; flex-direction:column; gap:8px; min-width:0; flex:1; }
+  .line1 { display:flex; flex-wrap:wrap; gap:6px; align-items:center; }
+  .line2 { display:flex; gap:10px; align-items:center; }
+  h1 { font-size:17px; margin:0 8px 0 0; }
+  .pill { padding:3px 10px; border-radius:99px; border:1px solid var(--line); font-size:13px; white-space:nowrap; }
+  .pill.ok { color:var(--ok); border-color:var(--ok); }
+  .pill.bad { color:var(--bad); border-color:var(--bad); }
+  .pill.warn { color:var(--warn); border-color:var(--warn); }
+  #stop { width:190px; height:56px; font-size:26px; font-weight:800; background:#dc2626; color:#fff; border:0; }
+  #kill { width:140px; height:56px; font-size:22px; font-weight:800; background:#7f1d1d; color:#fff; border:0; }
+  #abox { width:210px; height:122px; border-radius:10px; padding:6px 10px; color:#fff; flex:none; }
+  #abox.green { background:#15803d; } #abox.amber { background:#b45309; } #abox.red { background:#b91c1c; } #abox.grey { background:#6b7280; }
+  #aBig { font-size:40px; font-weight:800; line-height:1.05; }
+  #aLines { font-size:12px; display:grid; grid-template-columns:1fr 1fr; gap:0 8px; }
+  #aSpark { width:100%; height:30px; display:block; margin-top:2px; }
+  @media (max-width:760px) {                         /* narrow screens: the angle box becomes a bar */
+    #top { flex-direction:column; }
+    #abox { width:100%; height:78px; display:flex; gap:12px; align-items:center; }
+    #aBig { font-size:30px; } #aLines { flex:1; } #aSpark { width:90px; margin:0; }
+  }
+  .banner { padding:10px 16px; font-weight:700; font-size:18px; text-align:center; }
+  #bCal { background:#fbbf24; color:#111; } #bKilled { background:#dc2626; color:#fff; }
+
+  /* ---- tabs ---- */
+  #tabs { display:flex; gap:4px; overflow-x:auto; padding:6px 12px 0; background:var(--bg); }
+  .tabbtn { border-radius:8px 8px 0 0; border-bottom:none; white-space:nowrap; }
+  .tabbtn.active { background:var(--accent); color:#fff; border-color:var(--accent); }
+  .tab { display:none; padding:12px; } .tab.active { display:block; }
+  .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(340px,1fr)); gap:12px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:12px; margin-bottom:12px; }
+  .card h2 { font-size:15px; margin:0 0 8px; } .card h3 { font-size:14px; margin:8px 0 4px; }
+  .row { display:flex; flex-wrap:wrap; gap:8px; align-items:center; margin:6px 0; }
+  button, select, input { font:inherit; color:var(--text); background:var(--card); border:1px solid var(--line); border-radius:6px; padding:6px 10px; }
+  button { cursor:pointer; } button:disabled { opacity:.4; cursor:not-allowed; }
+  button.hl { outline:3px solid var(--warn); }
+  button.primary { background:var(--accent); color:#fff; border-color:var(--accent); }
+  .muted { color:var(--muted); font-size:13px; } .warn { color:var(--warn); } .bigwarn { color:#fff; background:#b45309; padding:8px; border-radius:6px; font-weight:700; }
+  .grow { flex:1; }
+  .drive { display:grid; grid-template-columns:1fr 1fr; gap:10px; margin:10px 0; }
+  .drive button { height:80px; font-size:20px; font-weight:700; touch-action:none; user-select:none; }
+  button.active { background:var(--accent); color:#fff; }
+  .param { display:grid; grid-template-columns:78px 1fr 84px 30px 30px; gap:6px; align-items:center; margin:4px 0; }
+  .param.dirty input[type=number] { border-color:var(--warn); background:rgba(245,158,11,.2); }
+  .param.err input[type=number] { border-color:var(--bad); background:rgba(220,38,38,.25); }
+  canvas.plot { width:100%; height:300px; display:block; }
+  #console { height:420px; overflow-y:auto; font:12px ui-monospace,Consolas,monospace; background:var(--bg); border:1px solid var(--line); border-radius:6px; padding:6px; white-space:pre-wrap; }
+  #console .tx { color:var(--tx); } #console .err { color:var(--bad); }
+  table { border-collapse:collapse; width:100%; font-size:12px; } th, td { text-align:left; padding:3px 6px; border-bottom:1px solid var(--line); white-space:nowrap; }
+  .scroll { overflow-x:auto; }
+  .kv { display:grid; grid-template-columns:auto auto; gap:2px 12px; font-size:13px; justify-content:start; }
+  .cur { font-weight:700; color:var(--accent); }
+  ul.check { margin:4px 0 0 18px; padding:0; font-size:13px; color:var(--muted); }
+  .pass { color:var(--ok); font-weight:700; } .fail { color:var(--bad); font-weight:700; }
+  .tapgrid { display:grid; grid-template-columns:repeat(3,1fr); gap:6px; margin:6px 0; }
+</style>
+</head>
+<body>
+<header id="top">
+  <div id="topLeft">
+    <div class="line1">
+      <h1>Balance Bot</h1>
+      <span id="pConn" class="pill bad">Disconnected</span>
+      <span id="pRobot" class="pill">Robot: offline</span>
+      <span id="pCtl" class="pill">Ctl: -</span>
+      <span id="pRun" class="pill">Run: idle</span>
+      <span id="pTest" class="pill">Test ID: -</span>
+      <span id="pPing" class="pill">Ping: -</span>
+      <span id="pData" class="pill">Data: - Hz</span>
+      <button id="bTheme">Theme</button>
+    </div>
+    <div class="line2">
+      <button id="stop">STOP</button>
+      <button id="kill">KILL</button>
+      <span class="muted">Space / Esc / X = STOP</span>
+    </div>
+  </div>
+  <div id="abox" class="grey">
+    <div>
+      <div id="aBig">NO DATA</div>
+      <canvas id="aSpark" width="190" height="30"></canvas>
+    </div>
+    <div id="aLines"><span id="aSp">sp -</span><span id="aErr">err -</span><span id="aGyro">gyro -</span><span id="aOut">out -</span></div>
+  </div>
+</header>
+<div id="bCal" class="banner" hidden>Hold the robot STILL, then let go when the wheels start</div>
+<div id="bKilled" class="banner" hidden>KILLED, press RESET on the robot</div>
+<nav id="tabs"></nav>
+
+<main>
+  <!-- ===================== Setup ===================== -->
+  <section class="tab" id="tab-setup">
+    <div class="grid">
+      <div class="card">
+        <h2>Connection</h2>
+        <div class="row">
+          <select id="port"></select>
+          <button id="bRefresh">Refresh</button>
+          <label>baud <input id="baud" type="number" value="115200" style="width:90px"></label>
+        </div>
+        <div class="row">
+          <button id="bConnect">Connect</button>
+          <button id="bDisconnect">Disconnect</button>
+          <button id="bPing">Ping</button>
+          <label><input id="autoPing" type="checkbox" checked> Auto-ping (2 s)</label>
+          <span id="rtt">RTT: -</span>
+        </div>
+        <div class="muted">Only one program can use the port at a time (tuner.py must not run, nor miniterm or the debugger serial view).</div>
+      </div>
+      <div class="card">
+        <h2>Run info</h2>
+        <div class="row">
+          <label>Supply (V) <input id="volts" type="text" style="width:70px" maxlength="8"></label>
+          <label>Test ID <input id="testId" type="text" style="width:150px" maxlength="40"></label>
+        </div>
+        <div class="row">
+          <label class="grow">Note <input id="note" type="text" style="width:100%" maxlength="200"></label>
+          <button id="bSaveNote">Save note</button>
+        </div>
+        <div class="muted">The test tabs fill the Test ID by themselves. Supply, note and Test ID are written into the run file.</div>
+        <div id="runInfo" class="muted"></div>
+      </div>
+      <div class="card">
+        <h2>Manual drive</h2>
+        <label><input class="manualChk" type="checkbox" disabled> Enable manual drive</label>
+        <div class="row">
+          <label>Speed <input id="speed" type="range" min="10" max="60" value="30"></label>
+          <b id="speedVal">30</b> %
+        </div>
+        <div class="drive">
+          <button id="bFwd" disabled>FORWARD<br><small>W / &uarr;</small></button>
+          <button id="bBack" disabled>BACKWARD<br><small>S / &darr;</small></button>
+        </div>
+        <div class="warn">Wheels off the ground for the first test. Manual mode ignores the balance safety. W / S / arrows drive on this tab only.</div>
+      </div>
+    </div>
+  </section>
+
+  <!-- test tabs are built by JavaScript: tab-T1 ... tab-T9 -->
+  <div id="testTabs"></div>
+
+  <!-- ===================== Runs ===================== -->
+  <section class="tab" id="tab-runs">
+    <div class="grid">
+      <div class="card">
+        <h2>Last run</h2>
+        <div id="lastRun" class="kv muted">no finished run yet</div>
+        <div id="suggest" class="warn"></div>
+        <div class="row"><button id="bFolder">Open folder</button><button id="bCopy">Copy latest path</button></div>
+      </div>
+    </div>
+    <div class="card">
+      <h2>Recent runs</h2>
+      <div class="scroll"><table id="runs"></table></div>
+    </div>
+  </section>
+
+  <!-- ===================== Console ===================== -->
+  <section class="tab" id="tab-console">
+    <div class="card">
+      <h2>Console</h2>
+      <div id="console"></div>
+      <div class="row">
+        <input id="cmd" type="text" class="grow" maxlength="40" placeholder="raw command, e.g. get or kp=100" autocomplete="off">
+        <button id="bSend">Send</button>
+        <button id="bClear">Clear</button>
+        <label><input id="showBg" type="checkbox"> show HB / auto-ping</label>
+      </div>
+    </div>
+  </section>
+</main>
+
+<script>
+"use strict";
+const CFG = __CONFIG__;           // {token, port, baud, maxPct, saveDir} injected by the server
+
+// ============================================================ helpers
+const $ = id => document.getElementById(id);
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+// tiny element builder: h("div", {class:"x", onclick:fn, text:".."}, child, child...)
+function h(tag, attrs, ...kids) {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (k === "class") e.className = v; else if (k === "text") e.textContent = v;
+    else if (k.startsWith("on")) e[k] = v; else e.setAttribute(k, v);
+  }
+  kids.flat().forEach(c => { if (c !== null && c !== undefined) e.append(c); });
+  return e;
+}
+const avg = a => a.reduce((s, v) => s + v, 0) / (a.length || 1);
+const pct = (a, p) => { const s = [...a].sort((x, y) => x - y); return s.length ? s[Math.min(s.length - 1, Math.floor(p / 100 * s.length))] : 0; };
+const mmss = s => Math.floor(s / 60) + ":" + String(Math.floor(s % 60)).padStart(2, "0");
+const num = (v, d) => (typeof v === "number" ? v.toFixed(d) : (v === undefined || v === "" || v === null ? "-" : v));
+
+const state = { connected: false, robot: "offline", manualOn: false, driveDir: null, ctl: null, killed: false,
+                run: "idle", runN: 0, elapsed: 0, file: "", lastRun: null, sp: 0, testId: "",
+                tab: "setup", tests: { t1F: null, t3sp: null, t2pass: false } };
+
+// Parameter table (data only). dp = decimals shown. Page ranges are tighter than the firmware clamps.
+const PARAMS = [
+  { name: "kp",     label: "KP",         min: 0,    max: 200,    step: 1,      dp: 1 },
+  { name: "ki",     label: "KI",         min: 0,    max: 100,    step: 0.5,    dp: 1 },
+  { name: "kd",     label: "KD",         min: 0,    max: 5,      step: 0.1,    dp: 2 },
+  { name: "sp",     label: "SP (deg)",   min: -6,   max: 6,      step: 0.1,    dp: 2 },
+  { name: "mode",   label: "mode 1PI 2PD 3PID", min: 1, max: 3,  step: 1,      dp: 0 },
+  { name: "db",     label: "DB (deg)",   min: 0,    max: 1,      step: 0.1,    dp: 2 },
+  { name: "minpwm", label: "MIN PWM",    min: 0,    max: 250,    step: 5,      dp: 0 },
+  { name: "alpha",  label: "alpha",      min: 0.98, max: 0.9999, step: 0.0005, dp: 4 },
+];
+const paramRows = {};                     // name -> list of rows (one per tab that shows it)
+PARAMS.forEach(p => { paramRows[p.name] = []; });
+const eachRow = fn => Object.values(paramRows).forEach(list => list.forEach(fn));
+
+const lineHandlers = [];                  // every received line goes through these
+
+// ============================================================ theme
+function setTheme(t) { document.documentElement.dataset.theme = t; localStorage.setItem("theme", t); drawVisiblePlots(true); }
+$("bTheme").onclick = () => setTheme(document.documentElement.dataset.theme === "dark" ? "light" : "dark");
+
+// ============================================================ console
+const consoleEl = $("console");
+let lastDrive = { tx: "", rx: "" };
+let showPing = 0, showPong = 0;
+function addLine(kind, text) {
+  const div = h("div", { class: kind, text: (kind === "tx" ? "> " : kind === "err" ? "! " : "") + text });
+  consoleEl.appendChild(div);
+  while (consoleEl.childElementCount > 300) consoleEl.firstChild.remove();
+  consoleEl.scrollTop = consoleEl.scrollHeight;
+}
+function showInConsole(dir, text) {
+  const bg = $("showBg").checked;
+  if (!bg && dir === "rx" && text.startsWith("HB,")) return;
+  if (text === "ping" && dir === "tx" && !bg) { if (showPing > 0) { showPing--; showPong++; } else return; }
+  if (text.startsWith("PONG") && !bg) { if (showPong > 0) showPong--; else return; }
+  if (/^(fwd|back|pwm) /.test(text) || /^OK (fwd|back|pwm) /.test(text)) {
+    if (lastDrive[dir] === text) return;
+    lastDrive[dir] = text;
+  }
+  if (text === "stop" || text === "OK stop") lastDrive = { tx: "", rx: "" };
+  addLine(dir, text);
+}
+
+// ============================================================ talking to the server
+async function api(path, body) {
+  const options = { headers: { "X-Token": CFG.token } };
+  if (body !== undefined) { options.method = "POST"; options.body = JSON.stringify(body); }
+  const r = await fetch(path, options);
+  let data = {};
+  try { data = await r.json(); } catch (e) { /* no body */ }
+  if (!r.ok) throw new Error(data.error || ("HTTP " + r.status));
+  return data;
+}
+async function sendCmd(text) {            // the one command sender every part of the page uses
+  try { return await api("/cmd", { text }); }
+  catch (e) { addLine("err", text + " -> " + e.message); return null; }
+}
+// Send a command and wait for the robot's answer (OK ... / ERR ...). Resolves with the line, or null after the timeout.
+function sendAndConfirm(cmd, timeout = 1500) {
+  return new Promise(resolve => {
+    const m = /^(\w+)=/.exec(cmd), want = m ? "OK " + m[1] + "=" : "OK ";
+    const handler = text => { if (text.startsWith(want) || text.startsWith("ERR")) { done(text); } };
+    const timer = setTimeout(() => done(null), timeout);
+    function done(v) { clearTimeout(timer); const i = lineHandlers.indexOf(handler); if (i >= 0) lineHandlers.splice(i, 1); resolve(v); }
+    lineHandlers.push(handler);
+    sendCmd(cmd);
+  });
+}
+const ready = () => state.connected && state.robot === "ready";
+const canRun = () => ready() && !state.killed;
+
+// Test ID: shown in the status strip, written into the run file as "# EV t_ms=.. test=<id>" (nothing goes to the robot)
+async function setTestId(id) {
+  id = id.replace(/[^A-Za-z0-9_.: -]/g, "_").slice(0, 40);
+  state.testId = id; $("testId").value = id; render();
+  try { await api("/test", { id }); } catch (e) { addLine("err", "test id: " + e.message); }
+}
+$("testId").onchange = () => setTestId($("testId").value.trim());
+
+// ============================================================ samples, marks, angle box
+let rows = [];                            // [t_s, angle, acc, gyro, error, p, i, d, out]
+const MAX_ROWS = 40000;
+let marks = [];                           // {t, color, label}: vertical lines on the plots (taps, fall)
+let lastDataAt = 0, paused = false, freezeUntil = 0;
+const latestT = () => (rows.length ? rows[rows.length - 1][0] : 0);
+
+function addRows(batch) {
+  batch.forEach(r => rows.push([r[0] / 1000, ...r.slice(1)]));
+  if (rows.length > MAX_ROWS) rows.splice(0, rows.length - MAX_ROWS);
+  lastDataAt = performance.now();
+  updateAbox(); drawVisiblePlots(false);
+}
+function newRun() { rows = []; marks = []; freezeUntil = 0; drawVisiblePlots(true); }
+
+function updateAbox() {
+  const box = $("abox"), r = rows[rows.length - 1];
+  if (!r || performance.now() - lastDataAt > 1000) {
+    box.className = "grey"; $("aBig").textContent = "NO DATA";
+    ["aSp", "aErr", "aGyro", "aOut"].forEach(id => { $(id).textContent = ""; });
+    return;
+  }
+  const dev = Math.abs(r[1] - state.sp);
+  box.className = dev < 2 ? "green" : (dev <= 8 ? "amber" : "red");
+  $("aBig").textContent = r[1].toFixed(1) + "°";
+  $("aSp").textContent = "sp " + state.sp.toFixed(2);
+  $("aErr").textContent = "err " + (r[1] - state.sp).toFixed(1);
+  $("aGyro").textContent = "gyro " + r[3].toFixed(1);
+  $("aOut").textContent = "out " + Math.round(r[8]);
+  // 3 s sparkline of the angle
+  const c = $("aSpark"), g = c.getContext("2d"), w = c.width, hh = c.height, t1 = r[0];
+  g.clearRect(0, 0, w, hh);
+  const win = rows.filter(x => x[0] >= t1 - 3);
+  const span = Math.max(2, ...win.map(x => Math.abs(x[1] - state.sp)));
+  g.strokeStyle = "#fff"; g.lineWidth = 1.5; g.beginPath();
+  win.forEach((x, i) => { const px = (x[0] - (t1 - 3)) / 3 * w, py = hh / 2 - (x[1] - state.sp) / span * (hh / 2 - 2); if (i) g.lineTo(px, py); else g.moveTo(px, py); });
+  g.stroke();
+}
+setInterval(updateAbox, 100);
+
+// ============================================================ plots (canvas, no libraries)
+const plots = [];
+// panels: [{title, series:[{i|fn, color, name}], fixed:[lo,hi], sat:800, sp:true}]; opts.window seconds
+function makePlot(canvas, panels, opts = {}) {
+  const WINDOW = opts.window || 10;
+  const plot = { canvas, draw() {
+    const dpr = window.devicePixelRatio || 1, w = canvas.clientWidth, hgt = canvas.clientHeight;
+    if (!w || !hgt) return;
+    if (canvas.width !== Math.round(w * dpr)) { canvas.width = Math.round(w * dpr); canvas.height = Math.round(hgt * dpr); }
+    const ctx = canvas.getContext("2d");
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0); ctx.clearRect(0, 0, w, hgt);
+    const css = getComputedStyle(document.documentElement);
+    const colText = css.getPropertyValue("--text"), colLine = css.getPropertyValue("--line"), colMuted = css.getPropertyValue("--muted");
+    const tEnd = rows.length ? latestT() : WINDOW, tStart = tEnd - WINDOW;
+    const sl = rows.filter(r => r[0] >= tStart - 6);          // a little extra for the 5 s averages
+    const left = 46, right = 150, gap = 10, n = panels.length, ph = (hgt - 22 - (n - 1) * gap) / n;
+    panels.forEach((pn, k) => {
+      const top = 4 + k * (ph + gap);
+      const data = pn.series.map(s => (s.fn ? s.fn(sl) : sl.map(r => r[s.i])));
+      const vis = j => sl[j][0] >= tStart;
+      let lo = 0, hi = 0;
+      if (pn.fixed) { lo = pn.fixed[0]; hi = pn.fixed[1]; }
+      else {
+        data.forEach(arr => arr.forEach((v, j) => { if (vis(j)) { lo = Math.min(lo, v); hi = Math.max(hi, v); } }));
+        if (pn.sp) { lo = Math.min(lo, state.sp); hi = Math.max(hi, state.sp); }
+        const span = Math.max(hi - lo, pn.sp ? 2 : 20), mid = (hi + lo) / 2;
+        lo = Math.min(lo, mid - span / 2) - span * 0.05; hi = Math.max(hi, mid + span / 2) + span * 0.05;
+      }
+      const X = t => left + (t - tStart) / WINDOW * (w - left - right), Y = v => top + (1 - (v - lo) / (hi - lo)) * ph;
+      ctx.strokeStyle = colLine; ctx.fillStyle = colMuted; ctx.font = "11px system-ui"; ctx.lineWidth = 1;
+      for (let g = 0; g <= 4; g++) {
+        const v = lo + (hi - lo) * g / 4, y = Y(v);
+        ctx.globalAlpha = 0.5; ctx.beginPath(); ctx.moveTo(left, y); ctx.lineTo(w - right, y); ctx.stroke(); ctx.globalAlpha = 1;
+        ctx.fillText(Math.abs(v) >= 100 ? v.toFixed(0) : v.toFixed(1), 4, y + 4);
+      }
+      ctx.strokeStyle = colMuted; ctx.beginPath(); ctx.moveTo(left, Y(0)); ctx.lineTo(w - right, Y(0)); ctx.stroke();
+      if (pn.sat) {
+        ctx.setLineDash([4, 4]); ctx.strokeStyle = "#dc2626"; ctx.globalAlpha = 0.6;
+        [pn.sat, -pn.sat].forEach(v => { ctx.beginPath(); ctx.moveTo(left, Y(v)); ctx.lineTo(w - right, Y(v)); ctx.stroke(); });
+        ctx.setLineDash([]); ctx.globalAlpha = 1;
+      }
+      if (pn.sp) {
+        ctx.setLineDash([6, 4]); ctx.strokeStyle = "#f59e0b";
+        ctx.beginPath(); ctx.moveTo(left, Y(state.sp)); ctx.lineTo(w - right, Y(state.sp)); ctx.stroke(); ctx.setLineDash([]);
+      }
+      pn.series.forEach((s, si) => {
+        ctx.strokeStyle = s.color; ctx.lineWidth = 1.5; ctx.beginPath(); let first = true;
+        data[si].forEach((v, j) => { if (!vis(j)) return; const x = X(sl[j][0]), y = Y(v); if (first) { ctx.moveTo(x, y); first = false; } else ctx.lineTo(x, y); });
+        ctx.stroke(); ctx.lineWidth = 1;
+      });
+      marks.forEach(m => {
+        if (m.t < tStart || m.t > tEnd) return;
+        ctx.strokeStyle = m.color; ctx.beginPath(); ctx.moveTo(X(m.t), top); ctx.lineTo(X(m.t), top + ph); ctx.stroke();
+        if (k === 0 && m.label) { ctx.fillStyle = m.color; ctx.fillText(m.label, X(m.t) + 2, top + 10); }
+      });
+      ctx.font = "12px system-ui"; ctx.fillStyle = colText; ctx.fillText(pn.title, w - right + 8, top + 14);
+      pn.series.forEach((s, si) => {
+        const arr = data[si]; let last = null;
+        for (let j = arr.length - 1; j >= 0; j--) { if (vis(j)) { last = arr[j]; break; } }
+        ctx.fillStyle = s.color; ctx.fillText(s.name + " " + (last === null ? "-" : last.toFixed(1)), w - right + 8, top + 32 + si * 16);
+      });
+    });
+    ctx.fillStyle = colMuted; ctx.font = "11px system-ui";
+    ctx.fillText("t = " + tStart.toFixed(0) + " ... " + tEnd.toFixed(0) + " s" + (paused ? "   (paused)" : ""), left, hgt - 4);
+  } };
+  plots.push(plot);
+  return plot;
+}
+function drawVisiblePlots(force) {
+  if (!force && (paused || Date.now() < freezeUntil)) return;       // paused, or frozen 3 s after a fall
+  plots.forEach(p => { if (p.canvas.offsetParent !== null) p.draw(); });
+}
+window.addEventListener("resize", () => drawVisiblePlots(true));
+// a plot card = title + Pause button + canvas
+function plotCard(title, panels, opts) {
+  const canvas = h("canvas", { class: "plot" });
+  const pauseBtn = h("button", { class: "pauseBtn", style: "float:right", text: paused ? "Resume" : "Pause",
+    onclick: () => { paused = !paused; document.querySelectorAll(".pauseBtn").forEach(b => { b.textContent = paused ? "Resume" : "Pause"; }); drawVisiblePlots(true); } });
+  const card = h("div", { class: "card", style: "grid-column:1/-1" }, h("h2", { text: title }, pauseBtn), canvas);   // full row
+  makePlot(canvas, panels, opts);
+  return card;
+}
+// ready-made panel sets
+const SER = { angle: { i: 1, color: "#2563eb", name: "angle" }, acc: { i: 2, color: "#9ca3af", name: "acc" },
+              gyro: { i: 3, color: "#16a34a", name: "gyro" }, out: { i: 8, color: "#dc2626", name: "out" } };
+const P_OUT = [{ title: "output", series: [SER.out], fixed: [-1000, 1000], sat: 800 }];
+const P_ANGLE = [{ title: "angle (deg)", series: [SER.angle], sp: true }];
+const P_ANGLE_OUT = [{ title: "angle (deg)", series: [SER.angle], sp: true }, { title: "output", series: [SER.out], fixed: [-1000, 1000], sat: 800 }];
+const P_KD = [{ title: "angle (deg)", series: [SER.angle], sp: true }, { title: "gyro (deg/s)", series: [SER.gyro] },
+              { title: "output", series: [SER.out], fixed: [-1000, 1000], sat: 800 }];
+const P_ALPHA = [{ title: "angle (deg)", series: [SER.angle, SER.acc], sp: true }];
+// T3: angle with the sp line, and the mean of (angle - sp) over the last 5 s
+const mean5 = sl => { const out = []; let j = 0, sum = 0; sl.forEach((r, i) => { sum += r[1] - state.sp; while (sl[j][0] < r[0] - 5) { sum -= sl[j][1] - state.sp; j++; } out.push(sum / (i - j + 1)); }); return out; };
+const P_T3 = [{ title: "angle (deg)", series: [SER.angle], sp: true },
+              { title: "mean(angle - sp) 5 s", series: [{ fn: mean5, color: "#7c3aed", name: "mean5" }] }];
+
+// ============================================================ quick numbers of a step (from the data batches)
+function stepStats(sl) {
+  if (sl.length < 10) return null;
+  const a = sl.map(r => r[1]), o = sl.map(r => r[8]), span = sl[sl.length - 1][0] - sl[0][0];
+  const m = avg(a);
+  const signs = a.map(v => Math.sign(v - m)).filter(v => v !== 0);
+  let cross = 0; for (let i = 1; i < signs.length; i++) if (signs[i] !== signs[i - 1]) cross++;
+  const os = o.map(Math.sign).filter(v => v !== 0);
+  let flips = 0; for (let i = 1; i < os.length; i++) if (os[i] !== os[i - 1]) flips++;
+  return { ptp: pct(a, 95) - pct(a, 5), mean_err: m - state.sp, osc: (cross >= 4 && span > 0) ? cross / (2 * span) : 0,
+           flips: span > 0 ? flips / span : 0, sat: 100 * o.filter(v => Math.abs(v) >= 800).length / o.length,
+           accdiff: avg(sl.map(r => r[1] - r[2])) };
+}
+const NUMCOLS = { ptp: ["p2p deg", 2], mean_err: ["mean(a-sp)", 2], osc: ["osc Hz", 1], flips: ["flips/s", 1], sat: ["sat %", 1], accdiff: ["mean(a-acc)", 2] };
+
+// ============================================================ beep
+let audioCtx = null;
+function beep() {
+  try {
+    audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
+    const o = audioCtx.createOscillator(), g = audioCtx.createGain();
+    o.frequency.value = 880; g.gain.value = 0.15; o.connect(g); g.connect(audioCtx.destination); o.start(); o.stop(audioCtx.currentTime + 0.18);
+  } catch (e) { /* no audio: ignore */ }
+}
+
+// ============================================================ results log (server: tests_log.csv)
+async function saveResult(test, step, fields, numbers) {
+  try { await api("/test-result", { test, step, fields: fields || {}, numbers: numbers || {} }); addLine("tx", "saved result " + test + " " + step); return true; }
+  catch (e) { addLine("err", "save result: " + e.message); return false; }
+}
+// small table of the saved results of one test
+function resultsTable(test) {
+  const table = h("table"), box = h("div", { class: "scroll" }, table);
+  async function load() {
+    try {
+      const list = await api("/test-results?test=" + test);
+      table.innerHTML = "";
+      const cols = [["time", "time"], ["step", "step"], ["test_id", "test id"], ["ptp_angle", "p2p"], ["mean_err", "mean err"], ["osc_hz", "Hz"],
+                    ["sat_pct", "sat%"], ["fields", "fields"], ["note", "note"]];
+      const head = table.insertRow(); cols.forEach(([k, n]) => head.appendChild(h("th", { text: n })));
+      list.slice().reverse().slice(0, 12).forEach(r => { const tr = table.insertRow(); cols.forEach(([k]) => { tr.insertCell().textContent = r[k] || ""; }); });
+      return list;
+    } catch (e) { return []; }
+  }
+  return { el: box, load };
+}
+
+// ============================================================ step runner (shared component)
+const runners = [];
+// cfg: {test, steps:[{label, cmds:[]}], seconds, cols:[keys of NUMCOLS], phases:[{at, text}], extra(label)->fields}
+function makeRunner(cfg) {
+  let steps = cfg.steps, idx = 0, running = false, timer = null, hint = false, token = 0;
+  const tries = {}, results = [];
+  const secs = h("input", { type: "number", value: cfg.seconds || 10, min: 3, max: 900, style: "width:64px" });
+  const list = h("div"), status = h("div", { class: "muted" }), table = h("table");
+  const bStart = h("button", { class: "primary", text: "Start step", onclick: () => runStep() });
+  const bNext = h("button", { text: "Next", onclick: () => { idx = Math.min(steps.length - 1, idx + 1); hint = false; refresh(); } });
+  const bPrev = h("button", { text: "Previous", onclick: () => { idx = Math.max(0, idx - 1); hint = false; refresh(); } });
+  const bRepeat = h("button", { text: "Repeat", onclick: () => runStep() });
+  const el = h("div", {}, h("div", { class: "row" }, bStart, bNext, bPrev, bRepeat, h("label", {}, "countdown s ", secs)), list, status,
+                          h("div", { class: "scroll" }, table));
+  const runner = { el, refresh, pause, setSteps(s) { steps = s; idx = 0; hint = false; refresh(); }, current: () => (steps[idx] ? steps[idx].label : ""),
+                   stop() { token++; clearInterval(timer); running = false; refresh(); } };
+
+  function refresh() {
+    list.innerHTML = "";
+    if (!steps.length) list.append(h("div", { class: "muted", text: "no steps" }));
+    steps.forEach((s, i) => list.append(h("div", { class: i === idx ? "cur" : "", text: (i === idx ? "▶ " : "   ") + (i + 1) + ". " + s.label + (s.cmds.length ? "   [" + s.cmds.join(", ") + "]" : "") })));
+    const ok = canRun() && !running && (!cfg.locked || !cfg.locked());
+    bStart.disabled = !ok || !steps.length; bRepeat.disabled = !ok || !steps.length;
+    bNext.disabled = running || idx >= steps.length - 1; bPrev.disabled = running || idx <= 0;
+    bNext.classList.toggle("hl", hint && !running);
+    table.innerHTML = "";
+    if (results.length) {
+      const head = table.insertRow(); head.appendChild(h("th", { text: "step" }));
+      cfg.cols.forEach(k => head.appendChild(h("th", { text: NUMCOLS[k][0] })));
+      head.appendChild(h("th", { text: "" }));
+      results.forEach(r => {
+        const tr = table.insertRow(); tr.insertCell().textContent = r.label;
+        cfg.cols.forEach(k => { tr.insertCell().textContent = r.nums ? num(r.nums[k], NUMCOLS[k][1]) : "-"; });
+        tr.insertCell().append(h("button", { text: "Save result", onclick: () => saveResult(cfg.test, r.label, cfg.extra ? cfg.extra(r.label) : {}, r.nums || {}) }));
+      });
+    }
+  }
+  function pause(why) {                         // a RESET (BOOT) pauses the runner, the table stays
+    if (!running) return;
+    token++; clearInterval(timer); running = false; status.textContent = "paused: " + (why || "RESET"); refresh();
+  }
+  async function runStep() {
+    if (!canRun() || running || !steps[idx]) return;
+    const my = ++token, s = steps[idx];
+    running = true; hint = false; refresh(); beepPrime();
+    tries[idx] = (tries[idx] || 0) + 1;
+    const label = s.label + (tries[idx] > 1 ? " #" + tries[idx] : "");
+    await setTestId(cfg.test + "." + (idx + 1) + "_" + s.label.replace(/[^A-Za-z0-9.-]/g, ""));
+    for (const c of s.cmds) {                   // send the step's commands, wait for the robot to confirm each
+      status.textContent = "sending " + c + " ...";
+      const r = await sendAndConfirm(c);
+      if (my !== token) return;
+      if (!r || r.startsWith("ERR")) { status.textContent = c + " -> " + (r || "no confirmation") + " (step not started)"; running = false; refresh(); return; }
+    }
+    const t0 = latestT(), total = Number(secs.value) || 10, started = Date.now();
+    let phase = -1;
+    timer = setInterval(() => {
+      const el = (Date.now() - started) / 1000, left = total - el;
+      if (cfg.phases) cfg.phases.forEach((p, k) => { if (el >= p.at && k > phase) { phase = k; if (k > 0) beep(); } });
+      status.textContent = (cfg.phases && phase >= 0 ? cfg.phases[phase].text + ".  " : "") + "step " + (idx + 1) + ": " + Math.max(0, left).toFixed(0) + " s left";
+      if (left <= 0) {
+        clearInterval(timer); running = false;
+        const nums = stepStats(rows.filter(r => r[0] >= t0));
+        results.push({ label, nums }); hint = true; beep();
+        status.textContent = "step " + (idx + 1) + " done" + (nums ? "" : " (no data: the robot sent no samples)");
+        refresh();
+      }
+    }, 200);
+  }
+  const beepPrime = () => { audioCtx = audioCtx || null; try { audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)(); audioCtx.resume(); } catch (e) { /* ignore */ } };
+  runners.push(runner);
+  refresh();
+  return runner;
+}
+
+// ============================================================ parameter row (reusable)
+// p = {name,label,min,max,step,dp}. The row is "dirty" (orange) until the robot confirms that value.
+function makeParamRow(p, send) {
+  const row = h("div", { class: "param" });
+  row.innerHTML = '<span></span><input type="range"><input type="number"><button>-</button><button>+</button>';
+  const [label, slider, box, minus, plus] = row.children;
+  label.textContent = p.label;
+  [slider, box].forEach(i => { i.min = p.min; i.max = p.max; i.step = p.step; });
+  let confirmed = p.min, sent = null;
+  const show = v => { slider.value = v; box.value = Number(v).toFixed(p.dp); };
+  show(confirmed);
+  const clamp = v => Math.min(p.max, Math.max(p.min, Number(v)));
+  function sendNow() { const v = clamp(box.value); show(v); sent = v; row.classList.add("dirty"); row.classList.remove("err"); send(p.name + "=" + v.toFixed(p.dp)); }
+  // slider: only shows the value while dragging, sends on release ("change"); box: Enter / leave; +/-: at once
+  slider.oninput = () => { box.value = Number(slider.value).toFixed(p.dp); row.classList.add("dirty"); };
+  slider.onchange = sendNow; box.onchange = sendNow;
+  minus.onclick = () => { box.value = clamp(Number(box.value) - p.step); sendNow(); };
+  plus.onclick = () => { box.value = clamp(Number(box.value) + p.step); sendNow(); };
+  return {
+    el: row, sendNow,
+    confirm(v) { confirmed = v; if (sent !== null && Math.abs(v - sent) > p.step / 2) return; sent = null; show(v); row.classList.remove("dirty"); },
+    flash() { sent = null; row.classList.remove("dirty"); row.classList.add("err"); setTimeout(() => { row.classList.remove("err"); show(confirmed); }, 1500); },
+    setEnabled(on) { [slider, box, minus, plus].forEach(i => { i.disabled = !on; }); },
+  };
+}
+// a panel with the param rows of one tab + preset text + "Load test settings"
+function settingsPanel(keys, presetFn) {
+  const rowEls = keys.map(k => { const row = makeParamRow(PARAMS.find(p => p.name === k), sendCmd); paramRows[k].push(row); return row.el; });
+  const presetText = h("span", { class: "muted" });
+  const msg = h("span", { class: "muted" });
+  const refreshPreset = () => { presetText.textContent = presetFn ? Object.entries(presetFn()).map(([k, v]) => k + "=" + v).join("  ") : ""; };
+  const bLoad = h("button", { text: "Load test settings", disabled: "", onclick: async () => {
+    for (const [k, v] of Object.entries(presetFn())) { const r = await sendAndConfirm(k + "=" + v); msg.textContent = k + " -> " + (r || "no answer"); }
+  } });
+  loadButtons.push(bLoad);
+  refreshPreset();
+  const el = h("div", { class: "card" }, h("h2", { text: "Settings for this test" }), rowEls,
+    presetFn ? h("div", { class: "row" }, bLoad, presetText) : null, msg);
+  return { el, refreshPreset };
+}
+const loadButtons = [];
+
+// ============================================================ test tabs
+const TABS = [["setup", "Setup"], ["T1", "T1 Dead zone"], ["T2", "T2 Calibration"], ["T3", "T3 Balance point"], ["T4", "T4 MIN_PWM"],
+              ["T5", "T5 Deadband"], ["T6", "T6 KD"], ["T7", "T7 Push recovery"], ["T8", "T8 Alpha"], ["T9", "T9 Endurance"],
+              ["runs", "Runs"], ["console", "Console"]];
+const tabRefresh = {};                    // tab id -> function called when the tab is opened
+const setups = [];                        // settingsPanel objects (to refresh their preset text)
+
+function testHeader(name, goal, pass) {
+  return h("div", { class: "card" }, h("h2", { text: name }), h("div", { text: goal }), h("div", { class: "muted", text: "Pass: " + pass }));
+}
+function checklist(items) { return h("div", { class: "card" }, h("h3", { text: "Procedure" }), h("ul", { class: "check" }, items.map(t => h("li", { text: t })))); }
+// manual-drive checkbox (shared logic): sends "manual" or "stop" + "balance"
+function manualToggle() { return h("label", {}, h("input", { class: "manualChk", type: "checkbox", disabled: "" }), " Enable manual drive"); }
+// results form: fields = [{key,label,type:"number"|"text"|"select",options}], onSave(fields) optional
+function resultsForm(test, stepName, fields, extraEls) {
+  const inputs = {};
+  const rowsEl = fields.map(f => {
+    const input = f.type === "select" ? h("select", {}, f.options.map(o => h("option", { text: o }))) : h("input", { type: f.type || "text", style: "width:90px" });
+    inputs[f.key] = input;
+    return h("label", { style: "display:inline-block;margin:2px 10px 2px 0" }, f.label + " ", input);
+  });
+  const table = resultsTable(test);
+  const form = { inputs, table };
+  form.values = () => Object.fromEntries(Object.entries(inputs).map(([k, i]) => [k, i.value]));   // a tab may replace this
+  const bSave = h("button", { class: "primary", text: "Save result", onclick: async () => { if (await saveResult(test, typeof stepName === "function" ? stepName() : stepName, form.values())) table.load(); } });
+  form.el = h("div", { class: "card" }, h("h2", { text: "Results" }), h("div", {}, rowsEl), extraEls || null,
+                     h("div", { class: "row" }, bSave), h("h3", { text: "Saved results" }), table.el);
+  return form;
+}
+
+// ---- generic test tab: header, settings, steps, plot, results, checklist
+function buildTab(t) {
+  const sec = h("section", { class: "tab", id: "tab-" + t.id });
+  $("testTabs").append(sec);
+  const parts = [testHeader(t.name, t.goal, t.pass)];
+  const sp = t.rows.length || t.preset ? settingsPanel(t.rows, t.preset) : null;
+  if (sp) { setups.push(sp); parts.push(sp.el); }
+  const ctx = { sec, parts, runner: null, sp };
+  if (t.build) t.build(ctx);                                   // tab specific controls (nudge buttons, taps, ...)
+  if (t.steps) {
+    ctx.runner = makeRunner({ test: t.id, steps: typeof t.steps === "function" ? t.steps() : t.steps, seconds: t.seconds, cols: t.cols || ["ptp", "mean_err", "osc", "flips", "sat"],
+                              phases: t.phases, extra: l => (ctx.extra ? ctx.extra(l) : {}), locked: t.locked });
+    parts.push(h("div", { class: "card" }, h("h2", { text: "Steps" }), ctx.runner.el));
+  }
+  if (t.plot) parts.push(plotCard("Live plot (last 10 s)", t.plot));
+  if (ctx.after) ctx.after(ctx);                               // results panels (set by the tab specific build)
+  parts.push(checklist(t.check));
+  sec.append(h("div", { class: "grid" }, parts));
+  return ctx;
+}
+
+// ---- T1 Dead zone (manual mode, raw PWM)
+const T1CELLS = ["L fwd air", "L back air", "R fwd air", "R back air", "L fwd floor", "L back floor", "R fwd floor", "R back floor"];
+let sweep = null;
+function stopSweep(sendStop) { if (sweep) { clearInterval(sweep.timer); sweep = null; if (sendStop) sendCmd("stop"); } renderSweep(); }
+function renderSweep() { const s = $("bSweep"); if (s && sweep) s.disabled = true; const b = $("bMoving"); if (b) { b.disabled = !sweep; $("sweepInfo").textContent = sweep ? "sweeping: N = " + sweep.n : ""; } }
+function buildT1(ctx) {
+  const target = h("select", { id: "sweepTarget" }, T1CELLS.map(c => h("option", { text: c })));
+  const startN = h("input", { id: "sweepStart", type: "number", value: 40, min: 0, max: 600, style: "width:70px" });
+  const bSweep = h("button", { id: "bSweep", text: "Auto sweep", disabled: "", onclick: () => {
+    if (!canRun() || !state.manualOn) return;
+    stopSweep(false);                    // never leave an old sweep timer running (it would keep driving the other wheel)
+    const cell = target.value, wheelL = cell[0] === "L", sign = cell.includes("fwd") ? 1 : -1;
+    sweep = { n: Number(startN.value) || 0, started: Date.now(), cell, timer: null };
+    sweep.timer = setInterval(() => {
+      if (Date.now() - sweep.started > 1500) { sweep.n += 10; sweep.started = Date.now(); if (sweep.n > 600) { stopSweep(true); return; } }
+      const v = sign * sweep.n;
+      sendCmd("pwm " + (wheelL ? v : 0) + " " + (wheelL ? 0 : v)); renderSweep();
+    }, 100);
+    renderSweep();
+  } });
+  const bMoving = h("button", { id: "bMoving", text: "Moving!", disabled: "", onclick: () => {
+    if (!sweep) return;
+    form.inputs[sweep.cell.replace(/ /g, "_")].value = sweep.n; stopSweep(true); calc();
+  } });
+  ctx.parts.push(h("div", { class: "card" }, h("div", { class: "bigwarn", text: "Wheels in the AIR first." }),
+    h("div", { class: "row" }, manualToggle(), h("label", {}, "Left PWM ", h("input", { id: "pwmL", type: "number", min: -600, max: 600, step: 10, value: 0, style: "width:80px" })),
+      h("label", {}, "Right PWM ", h("input", { id: "pwmR", type: "number", min: -600, max: 600, step: 10, value: 0, style: "width:80px" })),
+      h("button", { id: "bPwm", text: "Hold PWM", disabled: "" })),
+    h("div", { class: "row" }, h("b", { text: "Auto sweep:" }), h("label", {}, "wheel / direction ", target), h("label", {}, "start N ", startN), "step 10, 1.5 s each",
+      bSweep, bMoving, h("span", { id: "sweepInfo", class: "muted" })),
+    h("div", { class: "muted", text: "Press Moving! when the wheel turns steadily: N goes into the table below." })));
+  const suggestion = h("div", {}), warnings = h("div", { class: "warn" });
+  const form = resultsForm("T1", "dead zone", T1CELLS.map(c => ({ key: c.replace(/ /g, "_"), label: c, type: "number" })),
+    h("div", {}, suggestion, warnings));
+  form.suggest = () => { const f = ["L_fwd_floor", "L_back_floor", "R_fwd_floor", "R_back_floor"].map(k => Number(form.inputs[k].value)).filter(v => v > 0); return f.length ? Math.max(...f) : null; };
+  const calc = () => {
+    const v = k => Number(form.inputs[k].value) || 0, w = [];
+    const sug = form.suggest(); state.tests.t1F = sug;
+    suggestion.textContent = sug ? "Suggested minpwm = " + sug + " (largest floor value)" : "Suggested minpwm: fill the floor values";
+    [["air", "air"], ["floor", "floor"]].forEach(([s]) => ["L", "R"].forEach(side => {
+      const f = v(side + "_fwd_" + s), b = v(side + "_back_" + s);
+      if (f && b && Math.abs(f - b) > 20) w.push(side + " " + s + ": one-side bias (|fwd - back| = " + Math.abs(f - b) + ")");
+    }));
+    ["fwd", "back"].forEach(d => ["air", "floor"].forEach(s => {
+      const l = v("L_" + d + "_" + s), r = v("R_" + d + "_" + s);
+      if (l && r && Math.abs(l - r) > 20) w.push(d + " " + s + ": will turn (|L - R| = " + Math.abs(l - r) + ")");
+    }));
+    warnings.textContent = w.join("\n"); warnings.style.whiteSpace = "pre-line";
+  };
+  Object.values(form.inputs).forEach(i => { i.oninput = calc; });
+  ctx.form = form; ctx.parts.push(form.el);
+  const baseValues = form.values;
+  form.values = () => ({ ...baseValues(), suggested_minpwm: form.suggest() || "" });     // Save uses the replaced function
+  tabRefresh.T1 = () => form.table.load();
+}
+
+// ---- T2 Calibration: every BOOT -> CAL is listed
+const calList = [];                       // {offx, offy, offz, stdx, stdy, stdz, start, retries}
+let calRetries = 0;
+function buildT2(ctx) {
+  const table = h("table"), summary = h("div", { class: "kv" }), verdict = h("div"), msg = h("span", { class: "muted" });
+  function recalc() {
+    table.innerHTML = "";
+    const head = table.insertRow(); ["#", "off x", "off y", "off z", "std x", "std y", "std z", "start angle", "retries"].forEach(n => head.appendChild(h("th", { text: n })));
+    calList.forEach((c, i) => { const tr = table.insertRow(); [i + 1, c.offx, c.offy, c.offz, c.stdx, c.stdy, c.stdz, c.start, c.retries].forEach((v, k) => { tr.insertCell().textContent = k === 0 || k === 8 ? v : v.toFixed(3); }); });
+    summary.innerHTML = ""; verdict.textContent = "";
+    if (!calList.length) return;
+    const offy = calList.map(c => c.offy), st = calList.map(c => c.start), stdy = calList.map(c => c.stdy);
+    const spread = a => Math.max(...a) - Math.min(...a);
+    const ok1 = spread(offy) <= 0.2, ok2 = Math.max(...stdy) < 1.0, ok3 = calList.length >= 5;
+    [["gyro off y: mean / spread", avg(offy).toFixed(3) + " / " + spread(offy).toFixed(3) + " dps  " + (ok1 ? "ok (<= 0.2)" : "FAIL")],
+     ["start_acc_angle: mean / spread", avg(st).toFixed(2) + " / " + spread(st).toFixed(2) + " deg"],
+     ["gyro std y: max", Math.max(...stdy).toFixed(3) + " dps  " + (ok2 ? "ok (< 1.0)" : "FAIL")], ["resets listed", calList.length + (ok3 ? "" : "  (need 5)")]]
+      .forEach(([k, v]) => summary.append(h("span", { text: k }), h("b", { text: v })));
+    ctx.pass = ok1 && ok2 && ok3;
+    verdict.className = ctx.pass ? "pass" : "fail"; verdict.textContent = ctx.pass ? "PASS" : "not passed yet";
+    ctx.stats = { n: calList.length, offy_mean: avg(offy), offy_spread: spread(offy), start_mean: avg(st), start_spread: spread(st), stdy_max: Math.max(...stdy) };
+  }
+  ctx.recalc = recalc; calViews.push(recalc);
+  const bUse = h("button", { text: "Use mean start angle as sp for T3", onclick: () => {
+    if (!calList.length) return; state.tests.t3sp = Number(avg(calList.map(c => c.start)).toFixed(2)); msg.textContent = "T3 preset sp = " + state.tests.t3sp; setups.forEach(s => s.refreshPreset());
+  } });
+  const bClear = h("button", { text: "Clear list", onclick: () => { calList.length = 0; recalc(); } });
+  ctx.parts.push(h("div", { class: "card" }, h("h2", { text: "Calibrations seen (BOOT -> CAL)" }),
+    h("div", { class: "muted", text: "Press RESET on the robot 5 times, hold it still each time. Each new CAL line is added here." }),
+    h("div", { class: "scroll" }, table), summary, verdict, h("div", { class: "row" }, bUse, bClear, msg)));
+  const res = resultsForm("T2", "calibration", [{ key: "comment", label: "comment", type: "text" }]);
+  res.values = () => ({ ...ctx.stats, pass: ctx.pass ? "Y" : "N", comment: res.inputs.comment.value });
+  ctx.parts.push(res.el);
+  ctx.res = res;
+  tabRefresh.T2 = () => { recalc(); res.table.load(); };
+  recalc();
+}
+const calViews = [];
+
+// ---- T3 Balance point
+function buildT3(ctx) {
+  const buttons = [-0.5, -0.3, -0.1, 0.1, 0.3, 0.5].map(d => h("button", { class: "nudge", style: "font-size:18px;min-width:68px", disabled: "",
+    text: (d > 0 ? "+" : "") + d, onclick: () => sendCmd("sp=" + Math.max(-8, Math.min(8, state.sp + d)).toFixed(2)) }));
+  nudgeButtons.push(...buttons);
+  ctx.parts.push(h("div", { class: "card" }, h("h2", { text: "Nudge the balance point (sp)" }), h("div", { class: "row" }, buttons)));
+  const hint = h("div", { class: "warn" });
+  ctx.after = c => {
+    const form = resultsForm("T3", () => (ctx.runner ? ctx.runner.current() : "try"), [
+      { key: "creep", label: "creep direction", type: "select", options: ["None", "Forward", "Back"] },
+      { key: "distance_cm", label: "distance cm", type: "number" }, { key: "seconds", label: "seconds", type: "number" }], hint);
+    const upd = () => { const v = form.inputs.creep.value; hint.textContent = v === "Forward" ? "crept forward -> lower sp" : v === "Back" ? "crept back -> raise sp" : ""; };
+    form.inputs.creep.onchange = upd; ctx.parts.push(form.el); tabRefresh.T3 = () => form.table.load();
+  };
+}
+const nudgeButtons = [];
+
+// ---- T7 Push recovery: taps inside each step
+function buildT7(ctx) {
+  const taps = {};                         // step label -> {light1:"R"|"F", ...}
+  let lastTap = null;
+  const info = h("div", { class: "muted" }), summary = h("div");
+  const bR = h("button", { text: "Recovered", disabled: "", onclick: () => outcome("R") });
+  const bF = h("button", { text: "Fell", disabled: "", onclick: () => outcome("F") });
+  const stepLabel = () => (ctx.runner ? ctx.runner.current() : "");
+  function outcome(v) {
+    if (!lastTap) return;
+    (taps[stepLabel()] = taps[stepLabel()] || {})[lastTap] = v; lastTap = null; bR.disabled = bF.disabled = true;
+    if (v === "F") { ctx.runner.stop(); info.textContent = "fell: step ended"; }
+    show();
+  }
+  function show() {
+    const rowsT = Object.entries(taps).map(([label, t]) => {
+      const light = ["light1", "light2", "light3"].filter(k => t[k] === "R").length, firm = ["firm1", "firm2", "firm3"].filter(k => t[k] === "R").length;
+      const pass = light === 3 && firm >= 2;
+      return h("div", {}, label + ": light " + light + "/3, firm " + firm + "/3 ", h("span", { class: pass ? "pass" : "fail", text: pass ? "PASS" : "" }));
+    });
+    summary.innerHTML = ""; summary.append(...rowsT);
+  }
+  const tapButtons = ["light1", "light2", "light3", "firm1", "firm2", "firm3"].map(k => h("button", { disabled: "", text: "Tap " + k, onclick: async () => {
+    try { await api("/mark", { name: "tap", value: k }); } catch (e) { addLine("err", "mark: " + e.message); return; }
+    marks.push({ t: latestT(), color: "#f59e0b", label: k }); lastTap = k; bR.disabled = bF.disabled = false; info.textContent = "tapped " + k + ": did it recover?"; drawVisiblePlots(true);
+  } }));
+  tapButtons.forEach(b => tapBtns.push(b));
+  ctx.parts.push(h("div", { class: "card" }, h("h2", { text: "Taps" }), h("div", { class: "tapgrid" }, tapButtons),
+    h("div", { class: "row" }, bR, bF), info, h("h3", { text: "Recovered per kp step" }), summary));
+  ctx.taps = taps; ctx.tapOutcome = [bR, bF];
+  ctx.after = c => {
+    const form = resultsForm("T7", stepLabel, [{ key: "comment", label: "comment", type: "text" }]);
+    form.values = () => ({ ...(taps[stepLabel()] || {}), comment: form.inputs.comment.value });
+    ctx.parts.push(form.el); tabRefresh.T7 = () => form.table.load();
+  };
+  ctx.extra = label => ({ ...(taps[label] || {}) });
+}
+const tapBtns = [];
+
+// ---- T8 alpha is locked until a T2 result with pass was saved
+function buildT8(ctx) {
+  const lock = h("div", { class: "bigwarn", text: "Locked: save a passing T2 result first (T2 Calibration tab)." });
+  ctx.parts.push(lock);
+  const check = async () => {
+    try { const list = await api("/test-results?test=T2"); state.tests.t2pass = list.some(r => (r.fields || "").includes("pass=Y")); } catch (e) { /* keep */ }
+    lock.hidden = state.tests.t2pass; render();
+  };
+  tabRefresh.T8 = check; ctx.check = check;
+}
+
+// ---- T9 Endurance
+function buildT9(ctx) {
+  ctx.after = c => {
+    const form = resultsForm("T9", "endurance", [
+      { key: "battery_v", label: "battery V", type: "number" }, { key: "floor", label: "floor surface", type: "text" },
+      { key: "fell_hands_off", label: "fell hands-off", type: "select", options: ["N", "Y"] }, { key: "fell_taps", label: "fell in taps", type: "select", options: ["N", "Y"] },
+      { key: "lurch", label: "sudden lurch", type: "select", options: ["N", "Y"] }]);
+    ctx.parts.push(form.el); tabRefresh.T9 = () => form.table.load();
+  };
+}
+
+// ---- the tests: name, goal, pass criterion (the wording is mine, edit here), rows, preset, steps, plot, checklist
+const TESTS = [
+  { id: "T1", name: "T1 Dead zone", goal: "Find the smallest raw PWM that turns each wheel (in the air, then on the floor).",
+    pass: "both wheels start within 20 counts of each other; suggested MIN_PWM = largest floor value", rows: [], build: buildT1, plot: P_OUT,
+    check: ["Wheels in the air first. Connect, wait for ready, tick Enable manual drive.", "Pick a wheel and direction, press Auto sweep, press Moving! when it turns steadily.",
+            "Repeat for all 8 cells (air, then on the floor), then Save result."] },
+  { id: "T2", name: "T2 Calibration", goal: "Check that the start-up calibration is repeatable (motors off).",
+    pass: "gyro offset y spread <= 0.2 dps over 5 resets and gyro std y < 1.0 dps", rows: [], build: buildT2, plot: P_ANGLE,
+    check: ["Robot on the floor at its balance point, still, motors not driven.", "Press RESET 5 times; wait for each CAL line to appear in the table.", "Save the result when it says PASS."] },
+  { id: "T3", name: "T3 Balance point", goal: "Find the setpoint where the robot stands without creeping.",
+    pass: "robot stands still (no creep) for 20 s", rows: ["sp", "kp", "kd", "db", "minpwm", "alpha"],
+    preset: () => ({ sp: state.tests.t3sp === null ? 0 : state.tests.t3sp, kp: 100, kd: 1.5, db: 0.5, minpwm: 120, alpha: 0.995 }),
+    steps: [{ label: "try1", cmds: [] }, { label: "try2", cmds: [] }, { label: "try3", cmds: [] }], seconds: 20, cols: ["mean_err", "ptp", "osc"],
+    build: buildT3, plot: P_T3,
+    check: ["Load test settings, hold the robot at the balance point and let go.", "Watch the creep, record direction / distance / seconds, nudge sp, try again."] },
+  { id: "T4", name: "T4 MIN_PWM", goal: "Find the MIN_PWM that keeps the robot quiet but still reacts.",
+    pass: "smallest p2p angle and fewest output flips without hunting", rows: ["minpwm"],
+    preset: () => ({ kp: 100, kd: 1.5, db: 0.5, alpha: 0.995 }),
+    steps: () => { const F = state.tests.t1F || 120; return [F - 20, F, F + 20, F + 40, 120].map(v => ({ label: "minpwm" + v, cmds: ["minpwm=" + v] })); },
+    seconds: 10, cols: ["ptp", "osc", "flips", "sat"], plot: P_ANGLE_OUT, build: buildT4,
+    check: ["Steps come from the T1 result F (edit the list before starting).", "Hold at the balance point for each step, compare the table."] },
+  { id: "T5", name: "T5 Deadband", goal: "Find the dead band that stops the hunting at the balance point.",
+    pass: "lowest output flips per second with p2p angle still small", rows: ["db"], preset: () => ({ kp: 100, kd: 1.5, minpwm: 120, alpha: 0.995 }),
+    steps: [0.5, 0.3, 0.1].map(v => ({ label: "db" + v, cmds: ["db=" + v] })), seconds: 10, cols: ["ptp", "flips", "osc", "sat"], plot: P_ANGLE_OUT,
+    check: ["Hold at the balance point for each step and compare the table."] },
+  { id: "T6", name: "T6 KD", goal: "Find the KD that damps the oscillation.",
+    pass: "no oscillation (osc Hz near 0) and small p2p angle", rows: ["kd"], preset: () => ({ kp: 100, db: 0.5, minpwm: 120, alpha: 0.995 }),
+    steps: [0.8, 1.2, 1.5, 2.0, 2.5].map(v => ({ label: "kd" + v, cmds: ["kd=" + v] })), seconds: 10, cols: ["ptp", "osc", "flips", "sat"], plot: P_KD,
+    check: ["Hold at the balance point for each step and compare the table."] },
+  { id: "T7", name: "T7 Push recovery", goal: "See how much push the robot recovers from at different KP.",
+    pass: "all 3 light taps and at least 2 of 3 firm taps recovered", rows: ["kp"], preset: () => ({ kd: 1.5, db: 0.5, minpwm: 120, alpha: 0.995 }),
+    steps: [80, 100, 120, 140].map(v => ({ label: "kp" + v, cmds: ["kp=" + v] })), seconds: 60, cols: ["ptp", "sat", "flips"],
+    build: buildT7, plot: P_ANGLE,
+    check: ["Start the step, let it settle, then press a Tap button as you tap the robot.", "Press Recovered or Fell. Fell ends the step."] },
+  { id: "T8", name: "T8 Alpha", goal: "Find the filter weight alpha with the best angle (needs a passing T2).",
+    pass: "mean(angle - acc_angle) within 1 deg", rows: ["alpha"], preset: () => ({ kp: 100, kd: 1.5, db: 0.5, minpwm: 120 }),
+    steps: [0.995, 0.997, 0.998].map(v => ({ label: "alpha" + v, cmds: ["alpha=" + v] })), seconds: 10, cols: ["ptp", "mean_err", "accdiff", "osc"],
+    build: buildT8, plot: P_ALPHA, locked: () => !state.tests.t2pass,
+    check: ["Hold at the balance point for each step and compare mean(a-acc)."] },
+  { id: "T9", name: "T9 Endurance", goal: "60 s run: 30 s hands off, then 30 s with taps.",
+    pass: "no fall in either phase and no sudden lurch", rows: [], preset: () => ({ kp: 100, kd: 1.5, db: 0.5, minpwm: 120, alpha: 0.995 }),
+    steps: [{ label: "endurance", cmds: [] }], seconds: 60, phases: [{ at: 0, text: "HANDS OFF" }, { at: 30, text: "TAPS now" }], cols: ["ptp", "mean_err", "sat"],
+    build: buildT9, plot: P_ANGLE_OUT,
+    check: ["Load test settings. Let go, do not touch for 30 s (beep), then tap it for 30 s."] },
+];
+
+// T4: the list of minpwm values can be edited before starting
+function buildT4(ctx) {
+  const input = h("input", { type: "text", style: "width:220px" });
+  const apply = () => { const vals = input.value.split(",").map(v => Number(v.trim())).filter(v => v >= 0 && v <= 250); ctx.runner.setSteps(vals.map(v => ({ label: "minpwm" + v, cmds: ["minpwm=" + v] }))); };
+  ctx.parts.push(h("div", { class: "card" }, h("h3", { text: "Steps (minpwm values, from T1 result F)" }), h("div", { class: "row" }, input, h("button", { text: "Apply", onclick: apply }))));
+  tabRefresh.T4 = () => { const F = state.tests.t1F || 120; input.value = [F - 20, F, F + 20, F + 40, 120].join(", "); if (ctx.runner) apply(); };
+}
+const tabCtx = {};
+TESTS.forEach(t => { tabCtx[t.id] = buildTab(t); });
+
+// ============================================================ tabs
+const tabBar = $("tabs");
+TABS.forEach(([id, name]) => tabBar.append(h("button", { class: "tabbtn", id: "tb-" + id, text: name, onclick: () => showTab(id) })));
+// leaving a tab: stop anything that moves the robot (switching tabs sends NOTHING otherwise)
+function leaveTab() {
+  const moving = state.driveDir !== null || sweep || state.manualOn;
+  stopDrive(true); stopSweep(false);
+  if (moving && (state.tab === "setup" || state.tab === "T1")) sendCmd("stop");
+}
+function showTab(id) {
+  if (id === state.tab) return;
+  leaveTab();
+  state.tab = id;
+  document.querySelectorAll(".tab").forEach(s => s.classList.toggle("active", s.id === "tab-" + id));
+  document.querySelectorAll(".tabbtn").forEach(b => b.classList.toggle("active", b.id === "tb-" + id));
+  if (tabRefresh[id]) tabRefresh[id]();
+  setups.forEach(s => s.refreshPreset());
+  render(); drawVisiblePlots(true);
+}
+
+// ============================================================ render: pills, banners, enable/disable
+function setPill(id, text, cls) { const el = $(id); el.textContent = text; el.className = "pill " + (cls || ""); }
+function render() {
+  setPill("pConn", state.connected ? "Connected" : "Disconnected", state.connected ? "ok" : "bad");
+  const r = state.robot;
+  setPill("pRobot", "Robot: " + r, r === "ready" ? "ok" : (r === "offline" ? "bad" : "warn"));
+  setPill("pCtl", state.ctl === null ? "Ctl: -" : "Ctl: " + (state.ctl === 1 ? "Manual" : "Balance"), state.ctl === 1 ? "warn" : (state.ctl === 0 ? "ok" : ""));
+  setPill("pRun", { idle: "Run: idle", calibrating: "Calibrating (hold still!)", recording: "Run " + state.runN + " " + mmss(state.elapsed || 0), ended: "Run " + state.runN + " ended" }[state.run],
+          state.run === "recording" ? "ok" : (state.run === "calibrating" ? "warn" : ""));
+  setPill("pTest", "Test ID: " + (state.testId || "-"), state.testId ? "ok" : "");
+  $("bCal").hidden = state.run !== "calibrating";
+  $("bKilled").hidden = !state.killed;
+  $("bConnect").disabled = state.connected; $("bDisconnect").disabled = !state.connected; $("bPing").disabled = !ready();
+  if ((!canRun()) && state.manualOn) { stopDrive(true); stopSweep(false); state.manualOn = false; }
+  const manualOk = canRun();
+  document.querySelectorAll(".manualChk").forEach(c => { c.disabled = !manualOk; c.checked = state.manualOn; });
+  const driveOk = manualOk && state.manualOn;
+  ["bFwd", "bBack", "bPwm", "bSweep"].forEach(id => { const b = $(id); if (b) b.disabled = !driveOk; });
+  ["bFwd", "bBack", "bPwm"].forEach(id => { const b = $(id); if (b) b.classList.toggle("active", state.driveDir === { bFwd: "fwd", bBack: "back", bPwm: "pwm" }[id]); });
+  const rowsOn = canRun() && !(state.tab === "T8" && !state.tests.t2pass);
+  eachRow(row => row.setEnabled(rowsOn));
+  loadButtons.forEach(b => { b.disabled = !rowsOn; });
+  nudgeButtons.forEach(b => { b.disabled = !rowsOn; });
+  const t7 = tabCtx.T7; tapBtns.forEach(b => { b.disabled = !canRun() || !(t7 && t7.runner); });
+  runners.forEach(rn => rn.refresh());
+  renderSweep();
+}
+
+// ============================================================ server events (SSE)
+function onMessage(m) {
+  if (m.t === "status") {
+    const was = state.robot;
+    state.connected = m.connected; state.robot = m.robot;
+    if (!m.connected || m.robot !== "ready") state.ctl = null;
+    if (m.robot === "booting" && was !== "booting") { state.killed = false; calRetries = 0; runners.forEach(rn => rn.pause("RESET")); }
+    if (m.connected && m.port) $("pConn").title = m.port + " @ " + m.baud;
+    render();
+  } else if (m.t === "stats") {
+    setPill("pData", "Data: " + m.data_per_s + " Hz", m.data_per_s > 0 ? "ok" : "");
+    if (m.rtt_ms !== null) { setPill("pPing", "Ping: " + m.rtt_ms + " ms", "ok"); $("rtt").textContent = "RTT: " + m.rtt_ms + " ms"; }
+  } else if (m.t === "line") {
+    showInConsole(m.dir, m.text);
+    if (m.dir === "rx") onRobotLine(m.text);
+  } else if (m.t === "cfg") {
+    PARAMS.forEach(p => { if (m[p.name] !== null && m[p.name] !== undefined) paramRows[p.name].forEach(r => r.confirm(Number(m[p.name]))); });
+    if (m.sp !== null && m.sp !== undefined) state.sp = Number(m.sp);
+    drawVisiblePlots(true);
+  } else if (m.t === "run") {
+    if (m.state === "calibrating" || (m.state === "recording" && m.n !== state.runN)) newRun();
+    state.run = m.state; state.runN = m.n; state.elapsed = m.elapsed_s;
+    if (m.file) state.file = m.file;
+    $("runInfo").textContent = m.file ? m.file : "";
+    render();
+  } else if (m.t === "data") {
+    addRows(m.rows);
+  } else if (m.t === "fall") {
+    marks.push({ t: m.t_ms / 1000, color: "#dc2626", label: "fall" }); freezeUntil = Date.now() + 3000;
+    if (m.reason === "KILL") { state.killed = true; render(); }
+    drawVisiblePlots(true);
+  } else if (m.t === "summary") {
+    showSummary(m); loadRuns();
+  }
+}
+function onRobotLine(text) {
+  let m;
+  if ((m = /^HB,\d+,(\d),(\d)/.exec(text))) state.ctl = +m[1];
+  else if (text === "OK ctl=manual") { state.ctl = 1; state.manualOn = true; }
+  else if (text === "OK ctl=balance") { state.ctl = 0; state.manualOn = false; }
+  else if (text === "ERR killed" || text === "ERR not manual") state.manualOn = false;
+  else if (text === "OK kill") state.killed = true;
+  else if (/^CAL_RETRY,/.test(text)) calRetries++;
+  else if ((m = /^CAL,(.+)$/.exec(text))) {
+    const f = m[1].split(",").map(Number);
+    if (f.length === 11 && f.every(Number.isFinite)) { calList.push({ offx: f[3], offy: f[4], offz: f[5], stdx: f[6], stdy: f[7], stdz: f[8], start: f[9], retries: calRetries }); calViews.forEach(v => v()); }
+  }
+  else if ((m = /^ERR range (\w+)/.exec(text)) && paramRows[m[1]]) paramRows[m[1]].forEach(r => r.flash());
+  [...lineHandlers].forEach(hd => hd(text));
+  if ((m = /^(?:OK |EV,\d+,)(\w+)=(-?[\d.]+)/.exec(text)) && paramRows[m[1]]) {
+    paramRows[m[1]].forEach(r => r.confirm(Number(m[2]))); if (m[1] === "sp") state.sp = Number(m[2]);
+  }
+  render();
+}
+function openEvents() {
+  const es = new EventSource("/events?token=" + encodeURIComponent(CFG.token));
+  es.onmessage = ev => onMessage(JSON.parse(ev.data));
+  es.onopen = () => { refreshPorts(); loadRuns(); };
+  es.onerror = () => { state.connected = false; state.robot = "offline"; state.manualOn = false; state.ctl = null; render(); setPill("pConn", "Server offline", "bad"); };
+}
+
+// ============================================================ Setup tab: connection
+async function refreshPorts() {
+  try {
+    const ports = await api("/ports");
+    const sel = $("port"), old = sel.value || CFG.port;
+    sel.innerHTML = "";
+    ports.forEach(p => sel.add(new Option(p.device + " - " + p.description, p.device)));
+    if (!ports.some(p => p.device === CFG.port)) sel.add(new Option(CFG.port, CFG.port));
+    sel.value = [...sel.options].some(o => o.value === old) ? old : CFG.port;
+  } catch (e) { addLine("err", "ports: " + e.message); }
+}
+$("bRefresh").onclick = refreshPorts;
+$("baud").value = CFG.baud;
+$("bConnect").onclick = async () => { try { await api("/connect", { port: $("port").value, baud: parseInt($("baud").value, 10) }); } catch (e) { addLine("err", "connect: " + e.message); } };
+$("bDisconnect").onclick = () => api("/disconnect", {}).catch(e => addLine("err", e.message));
+$("bPing").onclick = () => { showPing++; sendCmd("ping"); };
+setInterval(() => { if ($("autoPing").checked && ready()) sendCmd("ping"); }, 2000);
+
+// ============================================================ manual drive (Setup tab + T1)
+$("speed").oninput = () => { $("speedVal").textContent = $("speed").value; };
+document.addEventListener("change", async e => {
+  if (!e.target.classList || !e.target.classList.contains("manualChk")) return;
+  if (e.target.checked) { await sendCmd("manual"); }                         // manualOn becomes true when the robot answers OK
+  else { stopDrive(true); stopSweep(false); state.manualOn = false; await sendCmd("stop"); await sendCmd("balance"); }
+  render();
+});
+let driveTimer = null;
+function startDrive(dir) {
+  if (!canRun() || !state.manualOn || state.driveDir === dir) return;
+  clearInterval(driveTimer); state.driveDir = dir;
+  const pwm = v => Math.max(-600, Math.min(600, Math.round(Number(v) || 0)));
+  const send = () => sendCmd(dir === "pwm" ? "pwm " + pwm($("pwmL").value) + " " + pwm($("pwmR").value) : dir + " " + $("speed").value);
+  send(); driveTimer = setInterval(send, 100); render();
+}
+function stopDrive(quiet) {               // quiet = only clear the timer (the caller sends stop itself)
+  if (state.driveDir === null) return;
+  clearInterval(driveTimer); state.driveDir = null;
+  if (!quiet) sendCmd("stop");
+  render();
+}
+function emergencyStop() {                // big STOP: always works, three times 20 ms apart
+  clearInterval(driveTimer); state.driveDir = null; stopSweep(false);
+  for (let i = 0; i < 3; i++) setTimeout(() => api("/cmd", { text: "stop" }).catch(() => {}), i * 20);
+  addLine("tx", "STOP x3"); render();
+}
+$("stop").onclick = emergencyStop;
+$("kill").onclick = () => {               // KILL: always enabled, three times 20 ms apart. The robot stays off until RESET.
+  clearInterval(driveTimer); state.driveDir = null; stopSweep(false);
+  for (let i = 0; i < 3; i++) setTimeout(() => api("/cmd", { text: "kill" }).catch(e => addLine("err", "kill: " + e.message)), i * 20);
+  addLine("tx", "KILL x3");
+};
+function holdButton(el, dir) {
+  el.addEventListener("pointerdown", e => { el.setPointerCapture(e.pointerId); startDrive(dir); });
+  ["pointerup", "pointerleave", "pointercancel"].forEach(t => el.addEventListener(t, () => { if (state.driveDir === dir) stopDrive(); }));
+}
+holdButton($("bFwd"), "fwd"); holdButton($("bBack"), "back"); holdButton($("bPwm"), "pwm");
+window.addEventListener("blur", () => stopDrive());
+document.addEventListener("visibilitychange", () => { if (document.hidden) stopDrive(); });
+const keyDrive = { KeyW: "fwd", ArrowUp: "fwd", KeyS: "back", ArrowDown: "back" };
+let keyDown = null;
+document.addEventListener("keydown", e => {
+  if (e.target.matches("input, textarea, select") || e.repeat) return;
+  if (e.code in keyDrive) { if (state.tab !== "setup") return; e.preventDefault(); keyDown = e.code; startDrive(keyDrive[e.code]); }   // W / S only on the Setup tab
+  else if (["Space", "Escape", "KeyX"].includes(e.code)) { e.preventDefault(); emergencyStop(); }                                       // STOP everywhere
+});
+document.addEventListener("keyup", e => { if (e.code === keyDown) { keyDown = null; stopDrive(); } });
+
+// ============================================================ console input
+function sendRaw() { const text = $("cmd").value.trim(); if (!text) return; if (text === "ping") showPing++; sendCmd(text); $("cmd").value = ""; }
+$("bSend").onclick = sendRaw;
+$("cmd").addEventListener("keydown", e => { if (e.key === "Enter") sendRaw(); });
+$("bClear").onclick = () => { consoleEl.textContent = ""; };
+
+// ============================================================ run info, last run, recent runs
+let noteTimer = null;
+function pushRunInputs() {
+  clearTimeout(noteTimer);
+  noteTimer = setTimeout(() => {
+    api("/volts", { value: $("volts").value.trim() }).catch(e => addLine("err", "volts: " + e.message));
+    api("/note", { run: null, note: $("note").value }).catch(e => addLine("err", "note: " + e.message));
+  }, 400);
+}
+$("volts").oninput = pushRunInputs; $("note").oninput = pushRunInputs;
+$("bSaveNote").onclick = async () => {
+  try { await api("/volts", { value: $("volts").value.trim() }); await api("/note", { run: state.lastRun, note: $("note").value }); loadRuns(); }
+  catch (e) { addLine("err", "note: " + e.message); }
+};
+$("bFolder").onclick = () => api("/open-folder", {}).catch(e => addLine("err", "open folder: " + e.message));
+$("bCopy").onclick = () => {
+  const path = CFG.saveDir + "\\" + (state.file || "latest_run.txt");
+  (navigator.clipboard ? navigator.clipboard.writeText(path) : Promise.reject()).then(() => addLine("tx", "copied: " + path), () => addLine("err", "copy failed, path: " + path));
+};
+function showSummary(s) {
+  state.lastRun = s.run;
+  const f = (v, d) => num(v, d);
+  const kv = [["run", s.run], ["duration", f(s.duration_s, 1) + " s"], ["end", s.end_reason],
+    ["tip", s.fall_reason ? f(s.tip_angle, 1) + " deg " + s.fall_direction + " (" + s.fall_reason + ")" : "-"],
+    ["mean / std / max angle", f(s.mean_angle, 2) + " / " + f(s.std_angle, 2) + " / " + f(s.max_abs_angle, 2)],
+    ["oscillation", f(s.osc_freq_hz, 1) + " Hz"], ["peak-to-peak", f(s.p2p_angle, 2) + " deg"], ["saturated", f(s.pct_saturated, 1) + " %"],
+    ["output sign flips", f(s.sign_flips_per_s, 1) + " /s"], ["sensor errors gyro / acc", s.errors_gyro + " / " + s.errors_acc]];
+  $("lastRun").innerHTML = "";
+  kv.forEach(([k, v]) => $("lastRun").append(h("span", { text: k }), h("b", { text: v })));
+  $("suggest").textContent = s.suggestions === undefined ? "" : (s.suggestions.length ? "Suggestion:\n" + s.suggestions.join("\n") : "Suggestion: none");
+  $("suggest").style.whiteSpace = "pre-line";
+}
+async function loadRuns() {
+  try {
+    const list = await api("/runs");
+    if (list.length && state.lastRun === null) showSummary(list[0]);
+    const cols = [["run", "run"], ["start_time", "time"], ["kp", "kp"], ["ki", "ki"], ["kd", "kd"], ["sp", "sp"], ["mode", "mode"], ["volts", "V"],
+                  ["duration_s", "dur s"], ["end_reason", "end"], ["test_id", "test"], ["note", "note"]];
+    const t = $("runs"); t.innerHTML = "";
+    const head = t.insertRow(); cols.forEach(([k, name]) => head.appendChild(h("th", { text: name })));
+    list.forEach(r => { const tr = t.insertRow(); cols.forEach(([k]) => { tr.insertCell().textContent = r[k] === undefined ? "" : r[k]; }); });
+  } catch (e) { /* page opened before the server is ready */ }
+}
+
+// ============================================================ self test (headless browser test, see test_server.py): #selftest
+async function selfTest() {
+  $("autoPing").checked = false;
+  while (!ready() || !rows.length) await sleep(100);
+  await sendCmd("get"); await sleep(300);                          // marker A
+  for (const [id] of TABS) { showTab(id); await sleep(120); }      // switching tabs must send nothing
+  showTab("setup"); await sleep(120);
+  const visible = ["setup", ...TESTS.map(t => t.id)].map(id => { showTab(id); const b = $("abox").getBoundingClientRect(), s = $("stop").getBoundingClientRect(); return b.width > 0 && !(b.left < s.right && b.right > s.left && b.top < s.bottom && b.bottom > s.top); });
+  await sleep(300); await sendCmd("get"); await sleep(300);        // marker B
+  showTab("T1"); await sleep(100);
+  document.querySelector("#tab-T1 .manualChk").click(); await sleep(500);   // manual on (sends "manual")
+  showTab("T5"); await sleep(400);                                  // leaving a manual tab must send "stop"
+  await sendCmd("get"); await sleep(200);                           // marker C
+  await sendCmd("balance"); await sleep(200);
+  showTab("T5"); tabCtx.T5.runner.el.querySelector("button").click(); await sleep(1500);   // step 1: Test ID EV + db=0.5
+  await sendCmd("get");                                              // marker D
+  // report to the test through the server (the note text is read by test_server.py)
+  await api("/note", { run: null, note: "SELFTEST DONE angle_box_ok=" + visible.every(Boolean) + " angle_text=" + $("aBig").textContent.replace(/[^ -~]/g, "deg") });
+}
+
+// ============================================================ go
+setTheme(localStorage.getItem("theme") || (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light"));
+document.getElementById("tab-setup").classList.add("active"); $("tb-setup").classList.add("active");
+render(); openEvents(); updateAbox();
+if (location.hash.startsWith("#tab=")) showTab(location.hash.slice(5));      // for screenshots: index.html#tab=T3
+if (location.hash === "#selftest") selfTest().catch(e => api("/note", { run: null, note: ("SELFTEST ERROR " + e.message + " " + (e.stack || "").split("\n")[1]).replace(/[^ -~]/g, "?").slice(0, 190) }));
+</script>
+</body>
+</html>

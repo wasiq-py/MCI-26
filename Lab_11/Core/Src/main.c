@@ -24,6 +24,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <math.h>
+#include <stdlib.h>
 
 /* USER CODE END Includes */
 
@@ -75,7 +76,13 @@ typedef struct
 
 // ---------- Filter settings ----------
 #define DT               0.005f    // seconds. 200 Hz control loop (TIM6). Used by the filter AND the PID
-#define CALIB_SAMPLES    20        // number of readings averaged in calibrate()
+#define CALIB_SAMPLES    20        // number of readings averaged in calibrate_old() (CAL_MODE 1)
+#define CAL_MODE         2         // 2 = new calibration (gyro offset from 400 samples with a movement check, NO accelerometer offsets, filter starts at the measured tilt). 1 = old way (20 samples, accelerometer offsets removed, filter starts at 0)
+#define CAL_SAMPLES      400       // CAL_MODE 2: readings averaged (400 x about 6.5 ms = about 2.6 s)
+#define CAL_DELAY_MS     5         // CAL_MODE 2: wait between two readings
+#define CAL_STD_LIMIT    1.0f      // CAL_MODE 2: gyro std (dps) of the tilt axis above this = the robot moved, redo
+#define CAL_MAX_TRIES    3         // CAL_MODE 2: how many times the calibration is tried
+#define FILTER_ALPHA     0.995f    // complementary filter: weight of the gyro (the accelerometer gets 1 - this). Default of the variable filter_alpha
 
 // ---------- Which axis tilts the robot? (tested, see the comment block above) ----------
 // 0 = X, 1 = Y, 2 = Z
@@ -85,35 +92,50 @@ typedef struct
 #define GYRO_SIGN        -1.0f     // +1 or -1: turns the gyro rate around
 
 // ---------- Output on the serial port ----------
-#define PRINT_MODE       2         // 1 = acc_angle,gyro_rate,angle (Task 1)   2 = angle,motor_output,error (Task 2)
+#define PRINT_MODE       3         // 1 = acc_angle,gyro_rate,angle (Task 1)   2 = angle,motor_output,error (Task 2)   3 = tuner.py protocol (D lines, 50 Hz)
 #define CHECK_IDS        0         // 1 = print the sensor IDs once at start (for checking), 0 = only numbers (for the plot)
+#if PRINT_MODE == 3
+#define DISPLAY_TICKS    4         // ticks between prints. 200 Hz / 4 = 50 Hz
+#else
 #define DISPLAY_TICKS    20        // ticks between prints. 200 Hz / 20 = 10 Hz
+#endif
 
 // ---------- Controller settings (tuned on the robot) ----------
-#define CONTROLLER_MODE  2         // 1 = PI, 2 = PD, 3 = PID  (P only is NOT allowed). KI is only used in mode 1 and 3
+#define CONTROLLER_MODE  2         // (default of the variable controller_mode) 1 = PI, 2 = PD, 3 = PID  (P only is NOT allowed). KI is only used in mode 1 and 3
 #define KP               100.0f    // proportional gain (output counts per degree)
-#define KI               1.0f      // integral gain (output counts per degree per second)
-#define KD               7.0f      // derivative gain (output counts per degree per second)
+#define KI               10.0f      // integral gain (output counts per degree per second)
+#define KD               1.5f      // derivative gain (output counts per degree per second)
 #define SETPOINT         0.0f      // wanted angle in degrees (0 = upright)
 #define INTEGRAL_LIMIT   300.0f    // anti-windup: the I term is kept between +/- this value (output counts)
 #define OUTPUT_LIMIT     1000.0f   // the PID output is kept between +/- this value (output counts, PWM goes 0 to 999)
 #define ANGLE_DEADBAND   0.5f      // degrees around the setpoint where the motors stay off
-#define RAMP_STEP        200       // the motor output can change at most this much per tick (output counts per 5 ms)
+#define RAMP_STEP        1000       // the motor output can change at most this much per tick (output counts per 5 ms)
 
 // ---------- Motor settings ----------
 #define MOTOR_SIGN_RIGHT -1        // +1 or -1: turns the right wheel direction around
 #define MOTOR_SIGN_LEFT  -1        // +1 or -1: turns the left wheel direction around
-#define MIN_PWM          80        // dead zone: smallest PWM (0 to 999) that makes the motor move
+#define MIN_PWM          120        // dead zone: smallest PWM (0 to 999) that makes the motor move
 #define MAX_PWM          999       // largest PWM = timer period (CCR goes 0 to 999)
 #define TEST_MOTORS      0         // 1 = only test the motors (no PID, no timer). Wheels OFF the ground! 0 = normal
 #define TEST_PWM         500       // PWM (0 to 999) used by the motor test
 
 // ---------- Safety ----------
-#define FALL_ANGLE       45.0f     // degrees. Above this angle the motors stop
+#define FALL_ANGLE       25.0f     // degrees. Above this angle the motors stop
 #define RESUME_ANGLE     20.0f     // degrees. Below this angle the controller starts again
+#define SAT_OUTPUT       800       // output (either direction) at or above this counts as "pushing hard"
+#define SAT_TICKS        100       // ticks in a row (100 ticks = 0.5 s) of pushing hard while |angle| grows = fallen
+#define MAX_RUN_SECONDS  0         // 0 = off. Above 0: fallen = 1 after this many seconds from the start (test runs always end)
+
+// ---------- Manual drive (dashboard) ----------
+#define MANUAL_MAX_PCT        60   // largest speed (percent) of the fwd / back commands
+#define MANUAL_TIMEOUT_TICKS  60   // a fwd / back command expires after this many ticks (60 ticks = 300 ms)
+#define MANUAL_MAX_RAW_PWM    600  // largest raw PWM of the "pwm L R" command
 
 // ---------- Timing test ----------
 #define TIMING_TEST      0         // 1 = measure the interrupt time and print the longest one (microseconds) every second. 0 = normal
+// ---------- Black box recorder ----------
+#define LOG_MODE         1         // 1 = record the last 2 s and print them after a fall (motors stay off until RESET). 0 = normal
+#define LOG_SIZE         400       // number of samples kept (400 samples at 200 Hz = 2 seconds)
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -138,20 +160,83 @@ float acc[3];            // accelerometer in g (X, Y, Z), offset removed
 float acc_offset[3];     // accelerometer offsets from calibration
 float gyro[3];           // gyroscope in degrees per second, offset removed
 float gyro_offset[3];    // gyroscope offsets from calibration
+float gyro_std[3];       // standard deviation of the gyro during calibration (CAL_MODE 2), dps
+float start_acc_angle = 0;   // mean tilt from the accelerometer during calibration (CAL_MODE 2): the filter starts here
 
 float acc_angle = 0;     // tilt angle from the accelerometer (degrees)
 float gyro_rate = 0;     // angular rate from the gyroscope (degrees/second)
 volatile float angle = 0;  // final filtered angle (degrees), shared with the interrupt
 
+// Settings that can be changed live over the serial port (commands kp=..., see handle_command).
+// They start with the macro values. main() writes them, the interrupt only reads them.
+volatile int controller_mode = CONTROLLER_MODE;    // 1 = PI, 2 = PD, 3 = PID
+volatile float kp = KP;                            // proportional gain
+volatile float ki = KI;                            // integral gain
+volatile float kd = KD;                            // derivative gain
+volatile float setpoint = SETPOINT;                // wanted angle (degrees)
+volatile float angle_deadband = ANGLE_DEADBAND;    // dead band (degrees)
+volatile int min_pwm = MIN_PWM;                    // smallest PWM that moves the motors
+volatile float filter_alpha = FILTER_ALPHA;        // complementary filter weight of the gyro
+
 PIDController pid;               // the controller
 volatile int motor_output = 0;   // value sent to the motors (positive = forward)
 volatile float pid_error = 0;    // error = setpoint - angle
 int fallen = 0;                  // 1 = robot fell over, motors are off
+volatile int control_mode = 0;   // 0 = BALANCE (default), 1 = MANUAL (fwd / back commands)
+volatile int manual_output = 0;  // output counts in MANUAL mode (positive = forward)
+volatile int manual_ticks = 0;   // ticks left before the manual command expires
+volatile int manual_raw = 0;     // 1 = the "pwm L R" command is active (raw PWM per wheel, no MIN_PWM)
+volatile int manual_pwm_left = 0;    // raw PWM of the left wheel (positive = forward)
+volatile int manual_pwm_right = 0;   // raw PWM of the right wheel
+volatile int killed = 0;         // 1 = "kill" command received, never resume
+volatile int fall_reason = 0;    // 1 = angle above FALL_ANGLE, 2 = saturation rule, 3 = kill command, 4 = MAX_RUN_SECONDS timer
+volatile float fall_angle_value = 0;   // angle at the moment fallen became 1
+volatile float fall_gyro = 0;          // gyro_rate at that moment
+volatile int fall_motor_output = 0;    // motor_output at that moment
+volatile uint32_t fall_ms = 0;         // time of the fall in ms since RUN_START
+uint32_t run_start_ms = 0;             // HAL_GetTick() when the run started
+volatile int pid_updated = 0;    // 1 = the PID ran in the last tick (0 = fallen or dead band)
+
+// One consistent copy of the values for the 50 Hz print (made in the interrupt, printed in main)
+volatile uint32_t snap_ms = 0;
+volatile float snap_angle = 0;
+volatile float snap_acc_angle = 0;
+volatile float snap_gyro = 0;
+volatile float snap_error = 0;
+volatile float snap_p = 0;
+volatile float snap_i = 0;
+volatile float snap_d = 0;
+volatile int snap_output = 0;
+
+// Serial command receiver (filled by the UART interrupt, parsed in main)
+uint8_t rx_byte = 0;                 // the byte that is being received
+char rx_line[48];                    // the line that is being built
+volatile int rx_len = 0;             // number of characters in rx_line
+volatile int cmd_ready = 0;          // 1 = a complete line is waiting for main() to parse it
+volatile int rx_bad = 0;             // 1 = the line being built is damaged (too long or UART error): throw it away
+volatile int rx_bad_report = 0;      // 1 = main() must send "ERR rx"
 int tick_count = 0;              // counts the 200 Hz interrupts
+int sat_count = 0;               // ticks in a row with |motor_output| >= SAT_OUTPUT
+float sat_start_angle = 0;       // |angle| when the current run of strong output started
+#if MAX_RUN_SECONDS > 0
+int run_ticks = 0;               // ticks since the start (for MAX_RUN_SECONDS)
+#endif
 volatile int display_flag = 0;   // set to 1 by the interrupt every 100 ms
+
+#if LOG_MODE
+float log_angle[LOG_SIZE];       // circular buffer: angle (degrees)
+float log_gyro[LOG_SIZE];        // circular buffer: gyro_rate (degrees/second)
+int log_motor[LOG_SIZE];         // circular buffer: motor_output sent to the motors
+int log_index = 0;               // where the next sample is written (wraps around)
+int log_count = 0;               // number of valid samples (stops at LOG_SIZE)
+volatile int log_running = 1;    // 1 = recording, 0 = stopped after a fall
+volatile int dump_ready = 0;     // 1 = main() must print the buffer once
+#endif
 
 float acc_raw[3];                // accelerometer in g, offset NOT removed
 float gyro_raw[3];               // gyroscope in degrees per second, offset NOT removed
+volatile int gyro_errors = 0;    // number of failed gyro reads (old values were kept)
+volatile int acc_errors = 0;     // number of failed accelerometer reads (old values were kept)
 
 volatile uint32_t isr_max_cycles = 0;   // longest interrupt time so far (CPU cycles)
 /* USER CODE END PV */
@@ -166,6 +251,7 @@ static void MX_USB_PCD_Init(void);
 static void MX_TIM3_Init(void);
 static void MX_TIM6_Init(void);
 /* USER CODE BEGIN PFP */
+void send_text(const char *text);       // defined further down, also used by calibrate_new()
 
 /* USER CODE END PFP */
 
@@ -212,12 +298,21 @@ void gyro_init(void)
 void gyro_read_all(void)
 {
   uint8_t command = GYRO_OUT_X_L | 0x80 | 0x40;
-  uint8_t data[6];
+  uint8_t data[6] = {0, 0, 0, 0, 0, 0};
+  HAL_StatusTypeDef status_tx;           // result of the SPI send
+  HAL_StatusTypeDef status_rx;           // result of the SPI receive
 
   HAL_GPIO_WritePin(GPIOE, GPIO_PIN_3, GPIO_PIN_RESET);   // CS low
-  HAL_SPI_Transmit(&hspi1, &command, 1, 1000);            // send start address
-  HAL_SPI_Receive(&hspi1, data, 6, 1000);                 // read XL XH YL YH ZL ZH
-  HAL_GPIO_WritePin(GPIOE, GPIO_PIN_3, GPIO_PIN_SET);     // CS high
+  status_tx = HAL_SPI_Transmit(&hspi1, &command, 1, 1000);   // send start address
+  status_rx = HAL_SPI_Receive(&hspi1, data, 6, 1000);        // read XL XH YL YH ZL ZH
+  HAL_GPIO_WritePin(GPIOE, GPIO_PIN_3, GPIO_PIN_SET);     // CS high (always, also after an error)
+
+  // If a transfer failed, do not use the data: keep the old gyro_raw and count the error
+  if (status_tx != HAL_OK || status_rx != HAL_OK)
+  {
+    gyro_errors = gyro_errors + 1;
+    return;
+  }
 
   // Join low and high bytes into signed numbers, then convert to dps
   gyro_raw[0] = (int16_t)((data[1] << 8) | data[0]) * GYRO_SCALE;   // X
@@ -244,10 +339,15 @@ void LSM_Init(void)
 // (10-bit data sits in the top of the 16 bits, so shift right by 6)
 void LSM_read_all(void)
 {
-  uint8_t data[6];
+  uint8_t data[6] = {0, 0, 0, 0, 0, 0};
   int16_t raw_x, raw_y, raw_z;
 
-  HAL_I2C_Mem_Read(&hi2c1, LSM_READ_ADDR, LSM_OUT_X_L | 0x80, 1, data, 6, 100);
+  // If the read failed, do not use the data: keep the old acc_raw and count the error
+  if (HAL_I2C_Mem_Read(&hi2c1, LSM_READ_ADDR, LSM_OUT_X_L | 0x80, 1, data, 6, 100) != HAL_OK)
+  {
+    acc_errors = acc_errors + 1;
+    return;
+  }
 
   raw_x = (int16_t)((data[1] << 8) | data[0]);
   raw_y = (int16_t)((data[3] << 8) | data[2]);
@@ -277,9 +377,9 @@ void read_sensors(void)
   gyro[2] = gyro_raw[2] - gyro_offset[2];
 }
 
-// Called ONCE before the while loop with the robot held upright and still.
+// CAL_MODE 1 (old way): called ONCE before the while loop with the robot held upright and still.
 // Averages 20 readings of each sensor. These averages are the "zero" values.
-void calibrate(void)
+void calibrate_old(void)
 {
   float acc_sum_x = 0;
   float acc_sum_y = 0;
@@ -327,6 +427,89 @@ void calibrate(void)
   }
 }
 
+// CAL_MODE 2: gyro offset = mean of 400 readings over about 2.6 s, with the standard deviation of each axis.
+// If the tilt axis moved (std above CAL_STD_LIMIT) it is repeated, at most CAL_MAX_TRIES times.
+// The accelerometer gets NO offsets, so acc_angle is the absolute tilt of the sensor.
+// start_acc_angle = mean tilt during the calibration (the filter starts there).
+void calibrate_new(void)
+{
+  float gyro_sum[3];
+  float gyro_sum_sq[3];
+  float angle_sum;
+  float mean;
+  float variance;
+  int try_number;
+  int n;
+  int axis;
+
+  for (try_number = 1; try_number <= CAL_MAX_TRIES; try_number++)
+  {
+    for (axis = 0; axis < 3; axis++)
+    {
+      gyro_sum[axis] = 0;
+      gyro_sum_sq[axis] = 0;
+    }
+    angle_sum = 0;
+
+    for (n = 0; n < CAL_SAMPLES; n++)
+    {
+      LSM_read_all();                    // fills acc_raw
+      gyro_read_all();                   // fills gyro_raw
+
+      for (axis = 0; axis < 3; axis++)
+      {
+        gyro_sum[axis] += gyro_raw[axis];
+        gyro_sum_sq[axis] += gyro_raw[axis] * gyro_raw[axis];
+      }
+      // same formula as update_angle(), without offsets
+      angle_sum += atan2f(ACC_SIGN * acc_raw[ACC_AXIS], fabsf(acc_raw[2])) * RAD_TO_DEG;
+
+      HAL_Delay(CAL_DELAY_MS);
+    }
+
+    for (axis = 0; axis < 3; axis++)
+    {
+      mean = gyro_sum[axis] / CAL_SAMPLES;
+      variance = gyro_sum_sq[axis] / CAL_SAMPLES - mean * mean;
+      if (variance < 0)
+      {
+        variance = 0;                    // tiny rounding error
+      }
+      gyro_offset[axis] = mean;
+      gyro_std[axis] = sqrtf(variance);
+    }
+    start_acc_angle = angle_sum / CAL_SAMPLES;
+
+    if (gyro_std[GYRO_AXIS] <= CAL_STD_LIMIT)
+    {
+      break;                             // the robot was still: done
+    }
+    if (try_number < CAL_MAX_TRIES)
+    {
+#if PRINT_MODE == 3
+      char msg[24];
+
+      sprintf(msg, "CAL_RETRY,%d\r\n", try_number);
+      send_text(msg);
+#endif
+    }
+  }
+
+  acc_offset[0] = 0;                     // no accelerometer offsets
+  acc_offset[1] = 0;
+  acc_offset[2] = 0;
+}
+
+// Called ONCE before the while loop with the robot held still.
+void calibrate(void)
+{
+#if CAL_MODE == 2
+  calibrate_new();
+#else
+  calibrate_old();
+#endif
+}
+
 // Make the angle from the accelerometer, the gyro rate, and the filtered angle
 void update_angle(void)
 {
@@ -340,19 +523,25 @@ void update_angle(void)
   gyro_rate = GYRO_SIGN * gyro[GYRO_AXIS];
 
   // Complementary filter: mostly gyro (short term), a little accelerometer (long term)
-  angle = 0.98f * (angle + gyro_rate * DT) + 0.02f * acc_angle;
+  float alpha = filter_alpha;                   // read the variable once (main() may change it)
+  angle = alpha * (angle + gyro_rate * DT) + (1.0f - alpha) * acc_angle;
 }
 
-// Print one comma-separated line (no labels).
+// Print one line.
 // PRINT_MODE 1: acc_angle,gyro_rate,angle    PRINT_MODE 2: angle,motor_output,error
+// PRINT_MODE 3: D,ms,angle,acc_angle,gyro_rate,error,p,i,d,output   (for tuner.py)
 void print_data(void)
 {
-  char msg[64];
+  char msg[96];
 
 #if PRINT_MODE == 1
   sprintf(msg, "%.2f,%.2f,%.2f\r\n", acc_angle, gyro_rate, angle);
-#else
+#elif PRINT_MODE == 2
   sprintf(msg, "%.2f,%d,%.2f\r\n", angle, motor_output, pid_error);
+#else
+  sprintf(msg, "D,%lu,%.2f,%.2f,%.2f,%.2f,%.1f,%.1f,%.1f,%d\r\n",
+          (unsigned long)snap_ms, snap_angle, snap_acc_angle, snap_gyro, snap_error,
+          snap_p, snap_i, snap_d, snap_output);
 #endif
 
   HAL_UART_Transmit(&huart1, (uint8_t *)msg, strlen(msg), 100);
@@ -364,9 +553,9 @@ void print_data(void)
 void PIDController_Init(PIDController * controller)
 {
   controller->sampling_time = DT;
-  controller->kp = KP;
-  controller->ki = KI;
-  controller->kd = KD;
+  controller->kp = kp;                   // gains come from the variables (the macros are only their start values)
+  controller->ki = ki;
+  controller->kd = kd;
 
   controller->proportional = 0;
   controller->integral = 0;
@@ -387,7 +576,7 @@ void PIDController_Update(PIDController * controller, float setpoint, float imu_
   controller->proportional = controller->kp * error;
 
   // I term (only in PI and PID mode)
-  if (CONTROLLER_MODE == 1 || CONTROLLER_MODE == 3)
+  if (controller_mode == 1 || controller_mode == 3)
   {
     controller->integral = controller->integral + controller->ki * error * controller->sampling_time;
 
@@ -409,7 +598,7 @@ void PIDController_Update(PIDController * controller, float setpoint, float imu_
   // D term (only in PD and PID mode).
   // The error changes at the opposite speed of the angle, so d(error)/dt = -gyro_rate.
   // The gyro rate is smoother than subtracting two errors (error - prev_error).
-  if (CONTROLLER_MODE == 2 || CONTROLLER_MODE == 3)
+  if (controller_mode == 2 || controller_mode == 3)
   {
     controller->derivative = controller->kd * (-gyro_rate);
   }
@@ -448,13 +637,13 @@ void set_motor_right(int speed)
   {
     HAL_GPIO_WritePin(GPIOC, GPIO_PIN_0, GPIO_PIN_SET);     // D8 high
     HAL_GPIO_WritePin(GPIOC, GPIO_PIN_1, GPIO_PIN_RESET);   // D12 low
-    pwm = speed + MIN_PWM;
+    pwm = speed + min_pwm;
   }
   else if (speed < 0)
   {
     HAL_GPIO_WritePin(GPIOC, GPIO_PIN_0, GPIO_PIN_RESET);   // D8 low
     HAL_GPIO_WritePin(GPIOC, GPIO_PIN_1, GPIO_PIN_SET);     // D12 high
-    pwm = -speed + MIN_PWM;
+    pwm = -speed + min_pwm;
   }
   else
   {
@@ -481,13 +670,13 @@ void set_motor_left(int speed)
   {
     HAL_GPIO_WritePin(GPIOC, GPIO_PIN_2, GPIO_PIN_SET);     // D7 high
     HAL_GPIO_WritePin(GPIOC, GPIO_PIN_3, GPIO_PIN_RESET);   // D6 low
-    pwm = speed + MIN_PWM;
+    pwm = speed + min_pwm;
   }
   else if (speed < 0)
   {
     HAL_GPIO_WritePin(GPIOC, GPIO_PIN_2, GPIO_PIN_RESET);   // D7 low
     HAL_GPIO_WritePin(GPIOC, GPIO_PIN_3, GPIO_PIN_SET);     // D6 high
-    pwm = -speed + MIN_PWM;
+    pwm = -speed + min_pwm;
   }
   else
   {
@@ -510,6 +699,52 @@ void set_motors(int output)
   set_motor_left(output);
 }
 
+// Raw drive of one wheel (command "pwm L R"): pwm -600..600 goes straight to the timer, NO MIN_PWM.
+// Positive = forward. The MOTOR_SIGN directions are kept.
+void set_motor_right_raw(int pwm)
+{
+  pwm = pwm * MOTOR_SIGN_RIGHT;
+  if (pwm > 0)
+  {
+    HAL_GPIO_WritePin(GPIOC, GPIO_PIN_0, GPIO_PIN_SET);
+    HAL_GPIO_WritePin(GPIOC, GPIO_PIN_1, GPIO_PIN_RESET);
+  }
+  else if (pwm < 0)
+  {
+    HAL_GPIO_WritePin(GPIOC, GPIO_PIN_0, GPIO_PIN_RESET);
+    HAL_GPIO_WritePin(GPIOC, GPIO_PIN_1, GPIO_PIN_SET);
+    pwm = -pwm;
+  }
+  else
+  {
+    HAL_GPIO_WritePin(GPIOC, GPIO_PIN_0, GPIO_PIN_RESET);
+    HAL_GPIO_WritePin(GPIOC, GPIO_PIN_1, GPIO_PIN_RESET);
+  }
+  __HAL_TIM_SET_COMPARE(&htim3, TIM_CHANNEL_1, pwm);
+}
+
+void set_motor_left_raw(int pwm)
+{
+  pwm = pwm * MOTOR_SIGN_LEFT;
+  if (pwm > 0)
+  {
+    HAL_GPIO_WritePin(GPIOC, GPIO_PIN_2, GPIO_PIN_SET);
+    HAL_GPIO_WritePin(GPIOC, GPIO_PIN_3, GPIO_PIN_RESET);
+  }
+  else if (pwm < 0)
+  {
+    HAL_GPIO_WritePin(GPIOC, GPIO_PIN_2, GPIO_PIN_RESET);
+    HAL_GPIO_WritePin(GPIOC, GPIO_PIN_3, GPIO_PIN_SET);
+    pwm = -pwm;
+  }
+  else
+  {
+    HAL_GPIO_WritePin(GPIOC, GPIO_PIN_2, GPIO_PIN_RESET);
+    HAL_GPIO_WritePin(GPIOC, GPIO_PIN_3, GPIO_PIN_RESET);
+  }
+  __HAL_TIM_SET_COMPARE(&htim3, TIM_CHANNEL_2, pwm);
+}
+
 // Motor wiring test: each motor forward 2 s, backward 2 s, then stop
 void test_motors(void)
 {
@@ -524,6 +759,310 @@ void test_motors(void)
   set_motor_left(-TEST_PWM);             // left backward
   HAL_Delay(2000);
   set_motor_left(0);                     // left stop
+}
+
+// ================= FALL, SERIAL OUTPUT AND COMMANDS =================
+
+// Send a text string over the serial port (called from main only, never from the interrupt)
+void send_text(const char *text)
+{
+  HAL_UART_Transmit(&huart1, (uint8_t *)text, strlen(text), 100);
+}
+
+// Stop the robot and remember why. Only the FIRST reason is kept.
+// reason: 1 = angle too big, 2 = saturation rule, 3 = kill command, 4 = MAX_RUN_SECONDS timer
+void set_fallen(int reason)
+{
+  if (fallen == 0)
+  {
+    fall_reason = reason;
+    fall_angle_value = angle;
+    fall_gyro = gyro_rate;
+    fall_motor_output = motor_output;
+    fall_ms = HAL_GetTick() - run_start_ms;
+    fallen = 1;
+  }
+}
+
+// Send the CFG line: all settings in one line
+void print_cfg(void)
+{
+  char msg[192];
+
+  sprintf(msg, "CFG,%d,%.3f,%.3f,%.3f,%.3f,%.3f,%d,%.4f,%.4f,%d,%.0f,%.0f,%.1f,%.1f,%d,%d,%d,%d\r\n",
+          controller_mode, kp, ki, kd, setpoint, angle_deadband, min_pwm, filter_alpha, DT,
+          RAMP_STEP, OUTPUT_LIMIT, INTEGRAL_LIMIT, FALL_ANGLE, RESUME_ANGLE,
+          SAT_OUTPUT, SAT_TICKS, MOTOR_SIGN_RIGHT, MOTOR_SIGN_LEFT);
+  send_text(msg);
+}
+
+// Answer a good command: "OK name=value" and the event line "EV,ms,name=value"
+void reply_ok(const char *name, const char *value_text)
+{
+  char msg[64];
+
+  sprintf(msg, "OK %s=%s\r\n", name, value_text);
+  send_text(msg);
+  sprintf(msg, "EV,%lu,%s=%s\r\n", (unsigned long)(HAL_GetTick() - run_start_ms), name, value_text);
+  send_text(msg);
+}
+
+// Answer a bad command: "ERR range name", "ERR value name" or "ERR cmd"
+void reply_err(const char *what, const char *name)
+{
+  char msg[48];
+
+  sprintf(msg, "ERR %s %s\r\n", what, name);
+  send_text(msg);
+}
+
+// Read the number after the "=" of a command. Returns 1 if the whole text is a number, else 0.
+int read_number(const char *text, float *value)
+{
+  char *end;
+
+  *value = (float)strtod(text, &end);
+  if (end == text || *end != '\0')
+  {
+    return 0;                            // nothing read, or extra characters after the number
+  }
+  return 1;
+}
+
+// Handle one command line (called from the main loop). Lowercase only. Commands:
+//   kp=  ki=  kd=  sp=  mode=  db=  minpwm=  alpha=   get   kill   ping
+void handle_command(const char *line)
+{
+  char value_text[24];
+  float value;
+  const char *name;                      // name of the setting
+  const char *number;                    // text after the "="
+  float low;                             // allowed range
+  float high;
+  int id;                                // 1 kp, 2 ki, 3 kd, 4 sp, 5 mode, 6 db, 7 minpwm, 8 alpha
+
+  if (strcmp(line, "ping") == 0)
+  {
+    send_text("PONG\r\n");
+    return;
+  }
+  if (strcmp(line, "get") == 0)
+  {
+    print_cfg();
+    return;
+  }
+  if (strcmp(line, "kill") == 0)
+  {
+    killed = 1;                          // never resume
+    set_fallen(3);                       // the interrupt turns the motors off in the next tick
+    send_text("OK kill\r\n");
+    return;
+  }
+
+  if (strcmp(line, "manual") == 0)
+  {
+    if (killed == 1)
+    {
+      send_text("ERR killed\r\n");
+      return;
+    }
+    manual_output = 0;
+    manual_ticks = 0;
+    manual_raw = 0;
+    control_mode = 1;                    // the interrupt keeps the motors at 0 until fwd / back
+    send_text("OK ctl=manual\r\n");
+    return;
+  }
+  if (strcmp(line, "balance") == 0)
+  {
+    if (killed == 1)
+    {
+      send_text("ERR killed\r\n");
+      return;
+    }
+    manual_output = 0;
+    manual_ticks = 0;
+    pid.integral = 0;
+    motor_output = 0;
+    sat_count = 0;
+    control_mode = 0;
+    send_text("OK ctl=balance\r\n");
+    return;
+  }
+  if (strcmp(line, "stop") == 0)         // accepted in every mode
+  {
+    manual_output = 0;
+    manual_ticks = 0;
+    manual_raw = 0;
+    set_motors(0);
+    send_text("OK stop\r\n");
+    return;
+  }
+  if (strncmp(line, "pwm ", 4) == 0)     // raw PWM per wheel, MANUAL mode only
+  {
+    int left;
+    int right;
+    char msg[32];
+
+    if (control_mode != 1)
+    {
+      send_text("ERR not manual\r\n");
+      return;
+    }
+    if (killed == 1)
+    {
+      send_text("ERR killed\r\n");
+      return;
+    }
+    if (sscanf(line + 4, "%d %d", &left, &right) != 2)
+    {
+      reply_err("value", "pwm");
+      return;
+    }
+    if (left < -MANUAL_MAX_RAW_PWM || left > MANUAL_MAX_RAW_PWM || right < -MANUAL_MAX_RAW_PWM || right > MANUAL_MAX_RAW_PWM)
+    {
+      reply_err("range", "pwm");
+      return;
+    }
+    manual_pwm_left = left;
+    manual_pwm_right = right;
+    manual_raw = 1;
+    manual_ticks = MANUAL_TIMEOUT_TICKS;
+    sprintf(msg, "OK pwm %d %d\r\n", left, right);
+    send_text(msg);
+    return;
+  }
+  if (strncmp(line, "fwd ", 4) == 0 || strncmp(line, "back ", 5) == 0)
+  {
+    int forward = (line[0] == 'f');      // 1 = fwd, 0 = back
+    int percent;
+    char msg[24];
+
+    if (control_mode != 1)
+    {
+      send_text("ERR not manual\r\n");
+      return;
+    }
+    if (killed == 1)
+    {
+      send_text("ERR killed\r\n");
+      return;
+    }
+    if (read_number(line + (forward ? 4 : 5), &value) == 0)
+    {
+      reply_err("value", forward ? "fwd" : "back");
+      return;
+    }
+    percent = (int)value;
+    if (percent < 0)
+    {
+      percent = 0;
+    }
+    if (percent > MANUAL_MAX_PCT)
+    {
+      percent = MANUAL_MAX_PCT;
+    }
+    // set_motor_* adds min_pwm itself, so only the part above it is scaled here
+    manual_output = percent * (MAX_PWM - min_pwm) / 100;
+    if (forward == 0)
+    {
+      manual_output = -manual_output;
+    }
+    manual_raw = 0;
+    manual_ticks = MANUAL_TIMEOUT_TICKS;
+    sprintf(msg, "OK %s %d\r\n", forward ? "fwd" : "back", percent);
+    send_text(msg);
+    return;
+  }
+
+  // Find which setting it is
+  if (strncmp(line, "kp=", 3) == 0)          { id = 1; name = "kp";     number = line + 3; low = 0;     high = 300;    }
+  else if (strncmp(line, "ki=", 3) == 0)     { id = 2; name = "ki";     number = line + 3; low = 0;     high = 100;    }
+  else if (strncmp(line, "kd=", 3) == 0)     { id = 3; name = "kd";     number = line + 3; low = 0;     high = 10;     }
+  else if (strncmp(line, "sp=", 3) == 0)     { id = 4; name = "sp";     number = line + 3; low = -8;    high = 8;      }
+  else if (strncmp(line, "mode=", 5) == 0)   { id = 5; name = "mode";   number = line + 5; low = 1;     high = 3;      }
+  else if (strncmp(line, "db=", 3) == 0)     { id = 6; name = "db";     number = line + 3; low = 0;     high = 2;      }
+  else if (strncmp(line, "minpwm=", 7) == 0) { id = 7; name = "minpwm"; number = line + 7; low = 0;     high = 400;    }
+  else if (strncmp(line, "alpha=", 6) == 0)  { id = 8; name = "alpha";  number = line + 6; low = 0.9f;  high = 0.9999f; }
+  else
+  {
+    send_text("ERR unknown\r\n");
+    return;
+  }
+
+  if (read_number(number, &value) == 0)
+  {
+    reply_err("value", name);
+    return;
+  }
+  if (value < low || value > high)
+  {
+    reply_err("range", name);
+    return;
+  }
+
+  // Write ONE variable (the PID copy is needed for the gains), then forget the integral
+  if (id == 1)      { kp = value; pid.kp = value; sprintf(value_text, "%.3f", value); }
+  else if (id == 2) { ki = value; pid.ki = value; sprintf(value_text, "%.3f", value); }
+  else if (id == 3) { kd = value; pid.kd = value; sprintf(value_text, "%.3f", value); }
+  else if (id == 4) { setpoint = value;           sprintf(value_text, "%.3f", value); }
+  else if (id == 5) { controller_mode = (int)(value + 0.5f); sprintf(value_text, "%d", controller_mode); }
+  else if (id == 6) { angle_deadband = value;     sprintf(value_text, "%.3f", value); }
+  else if (id == 7) { min_pwm = (int)(value + 0.5f); sprintf(value_text, "%d", min_pwm); }
+  else              { filter_alpha = value;       sprintf(value_text, "%.4f", value); }
+
+  pid.integral = 0;
+  reply_ok(name, value_text);
+}
+
+// UART receive interrupt: one byte arrived. Build the line, set cmd_ready on '\n'.
+// Only a few simple steps here, the parsing is done in main().
+void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
+{
+  if (huart->Instance == USART1)
+  {
+    if (cmd_ready == 0)                  // while main() has not parsed the last line, new bytes are dropped
+    {
+      if (rx_byte == '\n')
+      {
+        if (rx_bad == 1)
+        {
+          rx_bad = 0;                    // damaged line: throw it away
+          rx_len = 0;
+          rx_bad_report = 1;
+        }
+        else if (rx_len > 0)
+        {
+          rx_line[rx_len] = 0;           // end of the text
+          cmd_ready = 1;
+        }
+      }
+      else if (rx_byte != '\r')
+      {
+        if (rx_len < 47)
+        {
+          rx_line[rx_len] = (char)rx_byte;
+          rx_len = rx_len + 1;
+        }
+        else
+        {
+          rx_bad = 1;                    // line too long: discard it at the '\n'
+        }
+      }
+    }
+    HAL_UART_Receive_IT(&huart1, &rx_byte, 1);   // listen for the next byte
+  }
+}
+
+// UART error (for example overrun: a byte was lost because the TIM6 interrupt was running).
+// The line that is being built may be damaged, so mark it bad. Then listen again.
+void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart)
+{
+  if (huart->Instance == USART1)
+  {
+    rx_bad = 1;
+    HAL_UART_Receive_IT(&huart1, &rx_byte, 1);
+  }
 }
 /* USER CODE END 0 */
 
@@ -566,7 +1105,19 @@ int main(void)
   // Chip select of the gyro must start high (not selected)
   HAL_GPIO_WritePin(GPIOE, GPIO_PIN_3, GPIO_PIN_SET);
 
-  HAL_Delay(2000);                       // time to open the terminal
+#if PRINT_MODE == 3
+  send_text("BOOT,1\r\n");               // tells tuner.py that the board was reset
+#endif
+
+  // Start listening for commands (USART1 interrupt, lower priority than SysTick and TIM6)
+  // Priorities (set here so a CubeMX regenerate cannot undo them): SysTick 0 > USART1 1 > TIM6 2.
+  // The UART has no receive FIFO, so it must be able to interrupt the 0.9 ms TIM6 interrupt.
+  HAL_NVIC_SetPriority(TIM6_DAC_IRQn, 2, 0);
+  HAL_NVIC_SetPriority(USART1_IRQn, 1, 0);
+  HAL_NVIC_EnableIRQ(USART1_IRQn);
+  HAL_UART_Receive_IT(&huart1, &rx_byte, 1);
+
+  HAL_Delay(7000);                       // 7 s: open the terminal, place the robot at the balance point and let go
 
   gyro_init();                           // power on the gyroscope
   LSM_Init();                            // power on the accelerometer
@@ -582,6 +1133,9 @@ int main(void)
 #endif
 
   calibrate();                           // robot upright and still!
+#if CAL_MODE == 2
+  angle = start_acc_angle;               // the filter starts at the measured tilt (not 0)
+#endif
 
   PIDController_Init(&pid);              // set up the controller (gains from the macros)
 
@@ -608,6 +1162,48 @@ int main(void)
   DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
 #endif
 
+#if PRINT_MODE == 3
+  // Tell tuner.py how this run starts: time, calibration, start state, all settings
+  {
+    char msg[160];
+
+    run_start_ms = HAL_GetTick();
+    sprintf(msg, "RUN_START,%lu\r\n", (unsigned long)run_start_ms);
+    send_text(msg);
+
+    // old fields first, then gyro_std_x, gyro_std_y, gyro_std_z, start_acc_angle, cal_mode
+    sprintf(msg, "CAL,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%d\r\n",
+            acc_offset[0], acc_offset[1], acc_offset[2], gyro_offset[0], gyro_offset[1], gyro_offset[2],
+            gyro_std[0], gyro_std[1], gyro_std[2], start_acc_angle, CAL_MODE);
+    send_text(msg);
+
+    // One reading right after calibration = the start state.
+    // The filter output "angle" is put back to its start value afterwards (0, or the measured tilt in CAL_MODE 2).
+    read_sensors();
+    update_angle();
+    sprintf(msg, "INIT,%.2f,%.2f,%.2f\r\n", acc_angle, angle, gyro_rate);
+    send_text(msg);
+#if CAL_MODE == 2
+    angle = start_acc_angle;
+#else
+    angle = 0;
+#endif
+
+    print_cfg();
+    send_text("DATA_START\r\n");
+  }
+#else
+  run_start_ms = HAL_GetTick();
+#endif
+
+#if PRINT_MODE == 3
+  uint32_t last_hb_ms = 0;               // time of the last heartbeat line
+#endif
+
+  rx_len = 0;                            // forget any characters received during the start delay
+  cmd_ready = 0;
+  rx_bad = 0;
+
   // Start the 200 Hz timer interrupt only after calibration is finished
   HAL_TIM_Base_Start_IT(&htim6);
   /* USER CODE END 2 */
@@ -619,14 +1215,84 @@ int main(void)
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
+#if PRINT_MODE == 3
+    // Heartbeat once per second: the dashboard uses it to see that the robot is alive
+    if (HAL_GetTick() - last_hb_ms >= 1000)
+    {
+      char hb[48];
+
+      last_hb_ms = HAL_GetTick();
+      sprintf(hb, "HB,%lu,%d,%d\r\n", (unsigned long)last_hb_ms, control_mode, fallen);
+      send_text(hb);
+    }
+#endif
+
+    // A complete command line arrived: copy it, free the receiver, then handle it
+    if (cmd_ready == 1)
+    {
+      char cmd[48];
+
+      strcpy(cmd, rx_line);
+      rx_len = 0;
+      cmd_ready = 0;
+      handle_command(cmd);
+    }
+    if (rx_bad_report == 1)
+    {
+      rx_bad_report = 0;
+      send_text("ERR rx\r\n");
+    }
+
+#if LOG_MODE
+    // After a fall: print the whole buffer once, oldest sample first
+    if (dump_ready == 1)
+    {
+      char log_msg[96];                  // text buffer for one CSV line
+      int start = 0;                     // index of the oldest sample
+      int i;
+      int k;
+
+      if (log_count >= LOG_SIZE)
+      {
+        start = log_index;               // buffer is full: the oldest sample is the next one to be overwritten
+      }
+
+#if PRINT_MODE == 3
+      // What happened: time, reason, angle, gyro, output and the direction (F = forward, B = backward)
+      sprintf(log_msg, "FALL,%lu,%d,%.2f,%.2f,%d,%c\r\n", (unsigned long)fall_ms, fall_reason,
+              fall_angle_value, fall_gyro, fall_motor_output, (fall_angle_value - setpoint >= 0) ? 'F' : 'B');
+      HAL_UART_Transmit(&huart1, (uint8_t *)log_msg, strlen(log_msg), 100);
+#endif
+
+      // Header: how many sensor reads failed during the whole run
+      sprintf(log_msg, "ERRORS,%d,%d\r\n", gyro_errors, acc_errors);
+      HAL_UART_Transmit(&huart1, (uint8_t *)log_msg, strlen(log_msg), 100);
+
+      HAL_UART_Transmit(&huart1, (uint8_t *)"LOG_START\r\n", 11, 100);
+      for (i = 0; i < log_count; i++)
+      {
+        k = (start + i) % LOG_SIZE;
+        sprintf(log_msg, "%d,%.2f,%.2f,%d\r\n", i, log_angle[k], log_gyro[k], log_motor[k]);
+        HAL_UART_Transmit(&huart1, (uint8_t *)log_msg, strlen(log_msg), 100);
+      }
+      HAL_UART_Transmit(&huart1, (uint8_t *)"LOG_END\r\n", 9, 100);
+
+      dump_ready = 0;                    // print only once, then do nothing until RESET
+    }
+    if (log_running == 0)
+    {
+      display_flag = 0;                  // stopped after a fall: no more normal printing
+    }
+#endif
+
     // The control loop runs in the timer interrupt. Here we only print at 10 Hz.
     if (display_flag == 1)
     {
       display_flag = 0;
 #if TIMING_TEST
-      // Every 10 prints (1 second) show the longest interrupt time in microseconds
+      // Once per second show the longest interrupt time in microseconds
       timing_count = timing_count + 1;
-      if (timing_count >= 10)
+      if (timing_count >= 200 / DISPLAY_TICKS)
       {
         timing_count = 0;
         sprintf(timing_msg, "ISR max us = %lu\r\n", (unsigned long)(isr_max_cycles / (SystemCoreClock / 1000000)));
@@ -1016,59 +1682,129 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
     read_sensors();                      // read gyro and accelerometer
     update_angle();                      // complementary filter gives "angle"
 
-    // Safety: stop if the robot is too far over, start again when it is back near upright
-    if (fallen == 0)
+    if (control_mode == 1)
     {
-      if (fabsf(angle) > FALL_ANGLE)
+      // MANUAL: no fall / saturation safety, no PID. Drive the last command until it expires.
+      pid_error = setpoint - angle;
+      pid_updated = 0;
+      if (killed == 0 && manual_ticks > 0)
       {
-        fallen = 1;
-      }
-    }
-    else
-    {
-      if (fabsf(angle) < RESUME_ANGLE)
-      {
-        fallen = 0;
-      }
-    }
-
-    pid_error = SETPOINT - angle;
-
-    if (fallen == 1)
-    {
-      pid.integral = 0;                  // forget the integral
-      motor_output = 0;
-      set_motors(0);                     // both PWM = 0
-    }
-    else if (fabsf(angle - SETPOINT) < ANGLE_DEADBAND)
-    {
-      // Inside the dead band: motors off, no MIN_PWM, integral is NOT updated (frozen)
-      motor_output = 0;
-      set_motors(0);
-    }
-    else
-    {
-      PIDController_Update(&pid, SETPOINT, angle);
-
-      // Tilt forward = angle positive = error negative = pid.motor_output negative.
-      // We want the wheels to drive FORWARD (clockwise) then, so we turn the sign around.
-      target_output = (int)(-pid.motor_output);
-
-      // Ramp: the output may only move RAMP_STEP per tick, so it never jumps
-      if (target_output > motor_output + RAMP_STEP)
-      {
-        motor_output = motor_output + RAMP_STEP;
-      }
-      else if (target_output < motor_output - RAMP_STEP)
-      {
-        motor_output = motor_output - RAMP_STEP;
+        if (manual_raw == 1)
+        {
+          motor_output = (manual_pwm_left + manual_pwm_right) / 2;   // for the telemetry
+          set_motor_left_raw(manual_pwm_left);
+          set_motor_right_raw(manual_pwm_right);
+        }
+        else
+        {
+          motor_output = manual_output;
+          set_motors(manual_output);
+        }
+        manual_ticks = manual_ticks - 1;
       }
       else
       {
-        motor_output = target_output;
+        motor_output = 0;
+        set_motors(0);
+      }
+    }
+    else
+    {
+      // Safety: stop if the robot is too far over, start again when it is back near upright
+      if (fallen == 0)
+      {
+        if (fabsf(angle - setpoint) > FALL_ANGLE)
+        {
+          set_fallen(1);
+        }
+      }
+      else
+      {
+#if LOG_MODE == 0
+        // With the recorder on, the robot stays stopped after a fall until RESET
+        if (fabsf(angle - setpoint) < RESUME_ANGLE && killed == 0)
+        {
+          fallen = 0;
+        }
+#endif
       }
 
-      set_motors(motor_output);
+      // Second safety rule: output at or above SAT_OUTPUT for SAT_TICKS ticks in a row
+      // while |angle| is still growing means the robot cannot catch itself, so treat it as fallen
+      if (abs(motor_output) >= SAT_OUTPUT)
+      {
+        if (sat_count == 0)
+        {
+          sat_start_angle = fabsf(angle - setpoint);  // remember |angle - setpoint| where the strong output started
+        }
+        sat_count = sat_count + 1;
+        if (sat_count >= SAT_TICKS)
+        {
+          if (fabsf(angle - setpoint) > sat_start_angle)
+          {
+            set_fallen(2);                 // |angle| is bigger than 0.5 s ago: it is still falling
+          }
+          sat_count = 0;                   // otherwise start a new 0.5 s window
+        }
+      }
+      else
+      {
+        sat_count = 0;                     // output dropped below the limit: start again
+      }
+
+#if MAX_RUN_SECONDS > 0
+      // Test run timer: stop everything after MAX_RUN_SECONDS (200 ticks per second)
+      if (run_ticks < MAX_RUN_SECONDS * 200)
+      {
+        run_ticks = run_ticks + 1;
+      }
+      else
+      {
+        set_fallen(4);
+      }
+#endif
+
+      pid_error = setpoint - angle;
+
+      if (fallen == 1)
+      {
+        pid.integral = 0;                  // forget the integral
+        motor_output = 0;
+        set_motors(0);                     // both PWM = 0
+        pid_updated = 0;
+      }
+      else if (fabsf(angle - setpoint) < angle_deadband)
+      {
+        // Inside the dead band: motors off, no MIN_PWM, integral is NOT updated (frozen)
+        motor_output = 0;
+        set_motors(0);
+        pid_updated = 0;
+      }
+      else
+      {
+        PIDController_Update(&pid, setpoint, angle);
+        pid_updated = 1;
+
+        // Tilt forward = angle positive = error negative = pid.motor_output negative.
+        // We want the wheels to drive FORWARD (clockwise) then, so we turn the sign around.
+        target_output = (int)(-pid.motor_output);
+
+        // Ramp: the output may only move RAMP_STEP per tick, so it never jumps
+        if (target_output > motor_output + RAMP_STEP)
+        {
+          motor_output = motor_output + RAMP_STEP;
+        }
+        else if (target_output < motor_output - RAMP_STEP)
+        {
+          motor_output = motor_output - RAMP_STEP;
+        }
+        else
+        {
+          motor_output = target_output;
+        }
+
+        set_motors(motor_output);
+      }
     }
 
     // Every 20 ticks (100 ms) tell main() to print
@@ -1076,8 +1812,56 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
     if (tick_count >= DISPLAY_TICKS)
     {
       tick_count = 0;
+
+      // Copy the values now, so the printed line is one consistent moment
+      snap_ms = HAL_GetTick() - run_start_ms;
+      snap_angle = angle;
+      snap_acc_angle = acc_angle;
+      snap_gyro = gyro_rate;
+      snap_error = pid_error;
+      if (pid_updated == 1)
+      {
+        snap_p = pid.proportional;
+        snap_i = pid.integral;
+        snap_d = pid.derivative;
+      }
+      else
+      {
+        snap_p = 0;                      // the PID did not run (fallen or dead band)
+        snap_i = 0;
+        snap_d = 0;
+      }
+      snap_output = motor_output;
+
       display_flag = 1;
     }
+
+#if LOG_MODE
+    // Black box: save one sample at the end of every tick
+    if (log_running == 1)
+    {
+      log_angle[log_index] = angle;
+      log_gyro[log_index] = gyro_rate;
+      log_motor[log_index] = motor_output;
+
+      log_index = log_index + 1;
+      if (log_index >= LOG_SIZE)
+      {
+        log_index = 0;                   // wrap around, the oldest sample is overwritten
+      }
+      if (log_count < LOG_SIZE)
+      {
+        log_count = log_count + 1;
+      }
+
+      // The robot fell: stop recording and ask main() to print the buffer
+      if (fallen == 1 && control_mode == 0)   // no dump in MANUAL mode
+      {
+        log_running = 0;
+        dump_ready = 1;
+      }
+    }
+#endif
 
 #if TIMING_TEST
     // Save the longest interrupt time
@@ -1088,6 +1872,12 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
     }
 #endif
   }
+}
+
+// UART1 interrupt (defined here so it survives CubeMX regeneration)
+void USART1_IRQHandler(void)
+{
+  HAL_UART_IRQHandler(&huart1);
 }
 
 /* USER CODE END 4 */

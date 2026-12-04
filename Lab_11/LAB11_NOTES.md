@@ -324,3 +324,41 @@ Firmware: not changed for V2 (no re-flash needed if section 12 firmware is alrea
 - `python tools\dash\shots.py` saves a screenshot of every tab against the simulator in `tools/dash/screens/` (T2 after three simulated resets, T5 with a running step, T7 after a tap, plus a 480 px wide screen).
 - Layout notes from the screenshots: the angle box is visible and updating on every tab; on a 480 px screen the status pills wrap onto two lines and the tab bar scrolls sideways (a light scrollbar shows under it). No overlap found.
 - Git: `git add -f` also needs `Lab_11/tools/dash/cdp.py`, `Lab_11/tools/dash/shots.py` and the screens if you want them. Nothing was committed.
+
+## 16. Tuned defaults (from the test runs of 2026-12-03 / 04) and result snapshots
+
+### What the data said (D:\Balancing_bot_CSV, runs 1-28, tests_log.csv)
+- sp -4: mean angle -3.95 in 32 quiet windows of run 22 with mean output about 0. The balance point moves between sessions (about -3.2 to -4.8), so expect to nudge sp by +-0.5 after a RESET. KI is not used in mode 2 (PD).
+- minpwm: 30 and above gives 7-8.7 Hz hunting and 14-17 output flips/s (run 11 T4); 5-25 does not. With kp 100 and db 0.3 the PID output at the edge of the dead band is about 30, so wheels get about 50 PWM = the T1 floor.
+- db 0.3: smallest wobble with few flips (run 11: p2p 0.82 deg, 1.9 flips/s; db 0.1: 3.3 flips/s; db 0.5: wanders). kd 1.5-2.0: best damping (run 11 kd 2.0: 0.44 Hz, 0.8 flips/s); kd 2.5 more jitter and worse in run 11. kp 80-100 recover all 12 taps (run 22, kd 2.5); kp 120 fell.
+- The robot starts every run with the macro defaults, so the tuned values must be in main.c (run 28 came up with sp 0 / minpwm 120 / db 0.5 and fell).
+
+### Changes
+- main.c macros: KP 100, KI 10 (unused), KD 2.0, SETPOINT -4.0, ANGLE_DEADBAND 0.3, MIN_PWM 20, FILTER_ALPHA 0.995, CONTROLLER_MODE 2. Build: 0 warnings, FLASH 61892 B. Re-flash needed. Hold the robot near -4 deg at start-up (the filter starts at the measured tilt and the fall check is |angle - sp| > 25).
+- Dashboard (`TUNED` in index.html): all test presets keep these values and only the tested one changes (T3 sp from T2 if you used that button, else -4). T8 steps are now alpha 0.985, 0.99, 0.995 (the data showed mean(angle - acc) already -0.3 to -0.6 deg at 0.995 and bias grows with alpha). The simulator defaults match.
+- Results keep the settings of the STEP: Save now sends the settings the robot reported and the Test ID of that step, and the server writes them into tests_log.csv (kp..mode and test_id columns). Before, those columns held the settings of the moment you clicked Save. Old rows in tests_log.csv are unchanged (trust the step name and the run files for those). Results saved from the manual forms (T1, T2, T3, T7, T9) still use the settings at the click.
+- Sim: the fall check uses |angle - sp| like the firmware.
+- Tests: `test_server.py` has a new check for the stored step settings; all pass. The `project/` folder in the repo still holds the older copy until it is refreshed and pushed.
+
+## 17. Modular firmware (main.c split into modules with header files)
+
+The robot code was one 1900-line `main.c`. It is now split by job. The function bodies were copied unchanged; only headers, includes and a few call sites are new. Build: 0 warnings, RAM 8752 B (same), FLASH 61988 B (+96 B). Also compile-checked with PRINT_MODE 1/2/3, LOG_MODE 0/1, CAL_MODE 1/2, MAX_RUN_SECONDS 10, TIMING_TEST 1, TEST_MOTORS 1. Behaviour is meant to be identical; flash and run the dashboard tests as before.
+
+| Module (Core/Src + Core/Inc) | What it owns |
+|---|---|
+| `config.h` | every tunable number (macros only): pins/axes/signs, gains (start values), safety limits, manual limits, CAL_MODE, PRINT_MODE, LOG_MODE, TIMING_TEST |
+| `settings.c/.h` | the live settings (`kp ki kd setpoint angle_deadband min_pwm filter_alpha controller_mode`), start from the config.h macros at every reset |
+| `sensors.c/.h` | gyro (SPI) + accelerometer (I2C) reads with error counting, `read_sensors`, `calibrate` (CAL_MODE 1/2), `update_angle` (complementary filter); `angle`, `acc_angle`, `gyro_rate`, offsets |
+| `pid_controller.c/.h` | `PIDController` struct, `PIDController_Init/Update` (PI / PD / PID) |
+| `motors.c/.h` | `set_motor_right/left`, `set_motors`, the raw `..._raw` versions (no MIN_PWM), `test_motors` |
+| `control.c/.h` | run state (`fallen`, `killed`, `control_mode`, manual variables, `fall_*`, `snap_*`), `set_fallen`, and the 200 Hz TIM6 interrupt `HAL_TIM_PeriodElapsedCallback` (BALANCE: safety, dead band, PID, ramp; MANUAL: fwd/back/pwm) |
+| `blackbox.c/.h` | the 2 s recorder: `blackbox_record()` (end of every tick) and `blackbox_service()` (prints it once after a fall); empty when LOG_MODE 0 |
+| `comms.c/.h` | USART1: `send_text`, `print_data`, `print_cfg`, the command receiver and `handle_command`, heartbeat, `comms_send_run_header`, `USART1_IRQHandler` |
+| `main.c` | CubeMX init code plus the start-up sequence (USER CODE 2) and the main loop (USER CODE 3): `comms_service(); blackbox_service();` and the data print |
+
+Rules of thumb
+- To change a number: `config.h` (start values) or the live row in the dashboard. To add a serial command: `handle_command` in `comms.c`. To change the control law: `control.c` (loop) and `pid_controller.c`. Sensor filtering/calibration: `sensors.c`.
+- Dependencies go one way: `config` and `settings` at the bottom, then `sensors`, `pid_controller`, `motors`, then `control`, `blackbox`, `comms`, then `main`. (`sensors.c` only uses `comms.h` for `send_text` in the calibration retry message.)
+- CubeMX: the new files are listed in the root `CMakeLists.txt` (`target_sources`, a user part CubeMX does not regenerate). The peripheral handles (`hi2c1 hspi1 htim3 htim6 huart1`) are declared `extern` in `main.h` between `USER CODE BEGIN/END EFP`, so a regenerate keeps them. The TIM6 / USART1 priorities and the `USART1_IRQHandler` are still set in code, not in CubeMX.
+- Naming kept from the old code (`LSM_Init`, `gyro_read_all`, ...) so the notes in sections 1-16 still apply. `sat_count` is the only module-internal variable that is shared (`balance` command resets it); the other counters in `control.c` are `static`.
+- The `project/` folder in the repo is an older copy of the project and was not updated.

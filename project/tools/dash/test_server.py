@@ -118,7 +118,7 @@ assert cmd("manual")[0] == 200
 assert wait_for(lambda: link.ctl == 1)
 status, answer = cmd("fwd 99")
 assert status == 200 and answer["sent"] == "fwd 60"
-assert wait_for(lambda: link.output == 60 * (999 - 120) // 100)
+assert wait_for(lambda: link.output == 60 * (999 - link.params["minpwm"]) // 100)
 assert link.received[-1] == "fwd 60"
 assert wait_for(lambda: link.output == 0, 1.0)          # no new command: the robot stops by itself
 check("speed capped to 60, robot stops after 300 ms without a command")
@@ -361,6 +361,12 @@ log_lines = open(os.path.join(log_dir, "tests_log.csv"), encoding="utf-8").read(
 assert len(log_lines) == 3 and log_lines[0].startswith("time,run,test,step,test_id,kp,ki,kd,sp,db,minpwm,alpha,mode,ptp_angle"), log_lines[0]
 assert log_lines[0].count("time,run") == 1                                  # header written once
 check("test results: CSV rows, header written once, GET filters by test, bad input refused")
+# the settings and test id of the STEP are stored, not the settings of the moment of the Save click
+assert request("POST", "/test-result", {"test": "T4", "step": "minpwm30", "test_id": "T4.1_minpwm30", "numbers": {"ptp": 1.0},
+                                        "settings": {"kp": 100, "kd": 2.0, "db": 0.3, "sp": -4, "minpwm": 30, "alpha": 0.995, "mode": 2}})[0] == 200
+row_t4 = request("GET", "/test-results?test=T4")[1][0]
+assert row_t4["minpwm"] == "30" and row_t4["kd"] == "2.0" and row_t4["sp"] == "-4" and row_t4["test_id"] == "T4.1_minpwm30", row_t4
+check("a saved result keeps the settings and the test id of its step")
 
 # '# RESULT' line and '# EV tap=' in the run file while a run is recording
 link.fall_after = None

@@ -159,7 +159,7 @@ class SimLink(SerialLink):
 
     RANGES = {"kp": (0, 300), "ki": (0, 100), "kd": (0, 10), "sp": (-8, 8), "mode": (1, 3),
               "db": (0, 2), "minpwm": (0, 400), "alpha": (0.9, 0.9999)}
-    DEFAULTS = {"mode": 2, "kp": 100.0, "ki": 10.0, "kd": 1.5, "sp": 0.0, "db": 0.5, "minpwm": 120, "alpha": 0.995}
+    DEFAULTS = {"mode": 2, "kp": 100.0, "ki": 10.0, "kd": 2.0, "sp": -4.0, "db": 0.3, "minpwm": 20, "alpha": 0.995}
 
     def __init__(self, fast=False):
         super().__init__()
@@ -264,7 +264,7 @@ class SimLink(SerialLink):
                 angle = self._angle(t)
                 if self.ctl == 0:
                     self.output = self._output(angle)
-                    if abs(angle) > 25:
+                    if abs(angle - self.params["sp"]) > 25:      # like the firmware: distance from the setpoint
                         self._do_fall(1)
                         continue
                 gyro = (self._angle(t + 0.005) - angle) / 0.005
@@ -669,6 +669,14 @@ class App:
                         "test_id": rec.test_id, "note": rec.note})
             for name in ("kp", "ki", "kd", "sp", "db", "minpwm", "alpha", "mode"):
                 row[name] = "" if rec.settings.get(name) is None else rec.settings[name]
+            snap = body.get("settings")                  # settings of the step (sent by the page); else the settings of now
+            if isinstance(snap, dict):
+                for name in ("kp", "ki", "kd", "sp", "db", "minpwm", "alpha", "mode"):
+                    value = snap.get(name)
+                    if isinstance(value, (int, float)) and not isinstance(value, bool):
+                        row[name] = value
+            if printable(body.get("test_id"), 40):
+                row["test_id"] = body["test_id"]
             row["fields"] = " ".join("%s=%s" % kv for kv in clean.items())
             rec.write_result(test, step, clean)
         path = os.path.join(self.rec.save_dir, "tests_log.csv")

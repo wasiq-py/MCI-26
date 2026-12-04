@@ -211,7 +211,7 @@ const num = (v, d) => (typeof v === "number" ? v.toFixed(d) : (v === undefined |
 
 const state = { connected: false, robot: "offline", manualOn: false, driveDir: null, ctl: null, killed: false,
                 run: "idle", runN: 0, elapsed: 0, file: "", lastRun: null, sp: 0, testId: "",
-                tab: "setup", tests: { t1F: null, t3sp: null, t2pass: false } };
+                tab: "setup", cfg: {}, tests: { t1F: null, t3sp: null, t2pass: false } };    // cfg = settings the robot reported
 
 // Parameter table (data only). dp = decimals shown. Page ranges are tighter than the firmware clamps.
 const PARAMS = [
@@ -455,8 +455,9 @@ function beep() {
 }
 
 // ============================================================ results log (server: tests_log.csv)
-async function saveResult(test, step, fields, numbers) {
-  try { await api("/test-result", { test, step, fields: fields || {}, numbers: numbers || {} }); addLine("tx", "saved result " + test + " " + step); return true; }
+async function saveResult(test, step, fields, numbers, extra) {
+  // extra = {settings, test_id}: what was active during the step (the server would otherwise use the settings of now)
+  try { await api("/test-result", { test, step, fields: fields || {}, numbers: numbers || {}, ...(extra || {}) }); addLine("tx", "saved result " + test + " " + step); return true; }
   catch (e) { addLine("err", "save result: " + e.message); return false; }
 }
 // small table of the saved results of one test
@@ -509,7 +510,7 @@ function makeRunner(cfg) {
       results.forEach(r => {
         const tr = table.insertRow(); tr.insertCell().textContent = r.label;
         cfg.cols.forEach(k => { tr.insertCell().textContent = r.nums ? num(r.nums[k], NUMCOLS[k][1]) : "-"; });
-        tr.insertCell().append(h("button", { text: "Save result", onclick: () => saveResult(cfg.test, r.label, cfg.extra ? cfg.extra(r.label) : {}, r.nums || {}) }));
+        tr.insertCell().append(h("button", { text: "Save result", onclick: () => saveResult(cfg.test, r.label, cfg.extra ? cfg.extra(r.label) : {}, r.nums || {}, { settings: r.settings, test_id: r.testId }) }));
       });
     }
   }
@@ -539,7 +540,7 @@ function makeRunner(cfg) {
       if (left <= 0) {
         clearInterval(timer); running = false;
         const nums = stepStats(rows.filter(r => r[0] >= t0));
-        results.push({ label, nums }); hint = true; beep();
+        results.push({ label, nums, settings: { ...state.cfg }, testId: state.testId }); hint = true; beep();
         status.textContent = "step " + (idx + 1) + " done" + (nums ? "" : " (no data: the robot sent no samples)");
         refresh();
       }
@@ -818,6 +819,9 @@ function buildT9(ctx) {
 }
 
 // ---- the tests: name, goal, pass criterion (the wording is mine, edit here), rows, preset, steps, plot, checklist
+// The tuned values (the same as the macros in main.c). Every preset keeps them, only the tested value changes.
+const TUNED = { sp: -4.0, kp: 100, kd: 2.0, db: 0.3, minpwm: 20, alpha: 0.995 };
+const tuned = (...skip) => Object.fromEntries(Object.entries(TUNED).filter(([k]) => !skip.includes(k)));
 const TESTS = [
   { id: "T1", name: "T1 Dead zone", goal: "Find the smallest raw PWM that turns each wheel (in the air, then on the floor).",
     pass: "both wheels start within 20 counts of each other; suggested MIN_PWM = largest floor value", rows: [], build: buildT1, plot: P_OUT,
@@ -828,36 +832,36 @@ const TESTS = [
     check: ["Robot on the floor at its balance point, still, motors not driven.", "Press RESET 5 times; wait for each CAL line to appear in the table.", "Save the result when it says PASS."] },
   { id: "T3", name: "T3 Balance point", goal: "Find the setpoint where the robot stands without creeping.",
     pass: "robot stands still (no creep) for 20 s", rows: ["sp", "kp", "kd", "db", "minpwm", "alpha"],
-    preset: () => ({ sp: state.tests.t3sp === null ? 0 : state.tests.t3sp, kp: 100, kd: 1.5, db: 0.5, minpwm: 120, alpha: 0.995 }),
+    preset: () => ({ ...TUNED, sp: state.tests.t3sp === null ? TUNED.sp : state.tests.t3sp }),
     steps: [{ label: "try1", cmds: [] }, { label: "try2", cmds: [] }, { label: "try3", cmds: [] }], seconds: 20, cols: ["mean_err", "ptp", "osc"],
     build: buildT3, plot: P_T3,
     check: ["Load test settings, hold the robot at the balance point and let go.", "Watch the creep, record direction / distance / seconds, nudge sp, try again."] },
   { id: "T4", name: "T4 MIN_PWM", goal: "Find the MIN_PWM that keeps the robot quiet but still reacts.",
     pass: "smallest p2p angle and fewest output flips without hunting", rows: ["minpwm"],
-    preset: () => ({ kp: 100, kd: 1.5, db: 0.5, alpha: 0.995 }),
+    preset: () => tuned("minpwm"),
     steps: () => { const F = state.tests.t1F || 120; return [F - 20, F, F + 20, F + 40, 120].map(v => ({ label: "minpwm" + v, cmds: ["minpwm=" + v] })); },
     seconds: 10, cols: ["ptp", "osc", "flips", "sat"], plot: P_ANGLE_OUT, build: buildT4,
     check: ["Steps come from the T1 result F (edit the list before starting).", "Hold at the balance point for each step, compare the table."] },
   { id: "T5", name: "T5 Deadband", goal: "Find the dead band that stops the hunting at the balance point.",
-    pass: "lowest output flips per second with p2p angle still small", rows: ["db"], preset: () => ({ kp: 100, kd: 1.5, minpwm: 120, alpha: 0.995 }),
+    pass: "lowest output flips per second with p2p angle still small", rows: ["db"], preset: () => tuned("db"),
     steps: [0.5, 0.3, 0.1].map(v => ({ label: "db" + v, cmds: ["db=" + v] })), seconds: 10, cols: ["ptp", "flips", "osc", "sat"], plot: P_ANGLE_OUT,
     check: ["Hold at the balance point for each step and compare the table."] },
   { id: "T6", name: "T6 KD", goal: "Find the KD that damps the oscillation.",
-    pass: "no oscillation (osc Hz near 0) and small p2p angle", rows: ["kd"], preset: () => ({ kp: 100, db: 0.5, minpwm: 120, alpha: 0.995 }),
+    pass: "no oscillation (osc Hz near 0) and small p2p angle", rows: ["kd"], preset: () => tuned("kd"),
     steps: [0.8, 1.2, 1.5, 2.0, 2.5].map(v => ({ label: "kd" + v, cmds: ["kd=" + v] })), seconds: 10, cols: ["ptp", "osc", "flips", "sat"], plot: P_KD,
     check: ["Hold at the balance point for each step and compare the table."] },
   { id: "T7", name: "T7 Push recovery", goal: "See how much push the robot recovers from at different KP.",
-    pass: "all 3 light taps and at least 2 of 3 firm taps recovered", rows: ["kp"], preset: () => ({ kd: 1.5, db: 0.5, minpwm: 120, alpha: 0.995 }),
+    pass: "all 3 light taps and at least 2 of 3 firm taps recovered", rows: ["kp"], preset: () => tuned("kp"),
     steps: [80, 100, 120, 140].map(v => ({ label: "kp" + v, cmds: ["kp=" + v] })), seconds: 60, cols: ["ptp", "sat", "flips"],
     build: buildT7, plot: P_ANGLE,
     check: ["Start the step, let it settle, then press a Tap button as you tap the robot.", "Press Recovered or Fell. Fell ends the step."] },
   { id: "T8", name: "T8 Alpha", goal: "Find the filter weight alpha with the best angle (needs a passing T2).",
-    pass: "mean(angle - acc_angle) within 1 deg", rows: ["alpha"], preset: () => ({ kp: 100, kd: 1.5, db: 0.5, minpwm: 120 }),
-    steps: [0.995, 0.997, 0.998].map(v => ({ label: "alpha" + v, cmds: ["alpha=" + v] })), seconds: 10, cols: ["ptp", "mean_err", "accdiff", "osc"],
+    pass: "mean(angle - acc_angle) within 1 deg", rows: ["alpha"], preset: () => tuned("alpha"),
+    steps: [0.985, 0.99, 0.995].map(v => ({ label: "alpha" + v, cmds: ["alpha=" + v] })), seconds: 10, cols: ["ptp", "mean_err", "accdiff", "osc"],
     build: buildT8, plot: P_ALPHA, locked: () => !state.tests.t2pass,
     check: ["Hold at the balance point for each step and compare mean(a-acc)."] },
   { id: "T9", name: "T9 Endurance", goal: "60 s run: 30 s hands off, then 30 s with taps.",
-    pass: "no fall in either phase and no sudden lurch", rows: [], preset: () => ({ kp: 100, kd: 1.5, db: 0.5, minpwm: 120, alpha: 0.995 }),
+    pass: "no fall in either phase and no sudden lurch", rows: [], preset: () => tuned(),
     steps: [{ label: "endurance", cmds: [] }], seconds: 60, phases: [{ at: 0, text: "HANDS OFF" }, { at: 30, text: "TAPS now" }], cols: ["ptp", "mean_err", "sat"],
     build: buildT9, plot: P_ANGLE_OUT,
     check: ["Load test settings. Let go, do not touch for 30 s (beep), then tap it for 30 s."] },
@@ -937,7 +941,7 @@ function onMessage(m) {
     showInConsole(m.dir, m.text);
     if (m.dir === "rx") onRobotLine(m.text);
   } else if (m.t === "cfg") {
-    PARAMS.forEach(p => { if (m[p.name] !== null && m[p.name] !== undefined) paramRows[p.name].forEach(r => r.confirm(Number(m[p.name]))); });
+    PARAMS.forEach(p => { if (m[p.name] !== null && m[p.name] !== undefined) { paramRows[p.name].forEach(r => r.confirm(Number(m[p.name]))); state.cfg[p.name] = Number(m[p.name]); } });
     if (m.sp !== null && m.sp !== undefined) state.sp = Number(m.sp);
     drawVisiblePlots(true);
   } else if (m.t === "run") {
@@ -971,7 +975,7 @@ function onRobotLine(text) {
   else if ((m = /^ERR range (\w+)/.exec(text)) && paramRows[m[1]]) paramRows[m[1]].forEach(r => r.flash());
   [...lineHandlers].forEach(hd => hd(text));
   if ((m = /^(?:OK |EV,\d+,)(\w+)=(-?[\d.]+)/.exec(text)) && paramRows[m[1]]) {
-    paramRows[m[1]].forEach(r => r.confirm(Number(m[2]))); if (m[1] === "sp") state.sp = Number(m[2]);
+    paramRows[m[1]].forEach(r => r.confirm(Number(m[2]))); state.cfg[m[1]] = Number(m[2]); if (m[1] === "sp") state.sp = Number(m[2]);
   }
   render();
 }
